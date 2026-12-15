@@ -21,7 +21,9 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /** Camera background + calibrated-pinhole virtual scene renderer. All GL calls stay on the GL thread. */
 class SpatialRenderer : GLSurfaceView.Renderer {
@@ -185,7 +187,15 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         drawPointCloud(projection, view)
 
         val snapshot = workspace?.snapshot() ?: return
-        snapshot.objects.forEach { objectValue -> drawObject(objectValue, projection, view, poseSample.confidence) }
+        snapshot.objects.forEach { objectValue ->
+            drawObject(
+                objectValue,
+                projection,
+                view,
+                poseSample.confidence,
+                selected = objectValue.id == snapshot.selectedObjectId,
+            )
+        }
     }
 
     fun imagePixelForView(x: Float, y: Float): Vec2? {
@@ -204,6 +214,45 @@ class SpatialRenderer : GLSurfaceView.Renderer {
     }
 
     fun currentPose(): dev.tip.core.tracking.TimedPose? = poseHistory?.latest()
+
+    /** Hit-test object centers in the same calibrated viewport used for rendering. */
+    fun hitTestObject(viewX: Float, viewY: Float, minimumRadiusPx: Double): String? {
+        if (!viewX.isFinite() || !viewY.isFinite() || !minimumRadiusPx.isFinite() || minimumRadiusPx <= 0.0) return null
+        val info = cameraInfo ?: return null
+        val poseSample = poseHistory?.latest()?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        val transform = ImageToViewTransform.create(
+            info.intrinsics.imageWidth,
+            info.intrinsics.imageHeight,
+            info.relativeDisplayRotationDegrees,
+            viewWidth.coerceAtLeast(1),
+            viewHeight.coerceAtLeast(1),
+        )
+        val projection = CalibratedProjection.openGlMatrix(info.intrinsics, transform)
+        val view = CalibratedProjection.viewMatrix(poseSample.pose)
+        val viewProjection = multiply4(projection, view)
+        val focalPixels = sqrt(info.intrinsics.fx * info.intrinsics.fy)
+        val imageToViewScale = hypot(transform.a, transform.d)
+        val maxRadius = max(minimumRadiusPx, max(viewWidth, viewHeight) * 0.25)
+        val objects = workspace?.snapshot()?.objects.orEmpty()
+        return objects.mapNotNull { objectValue ->
+            val pointCamera = poseSample.pose.inverseTransformPoint(objectValue.pose.position)
+            if (!pointCamera.isFinite() || pointCamera.z <= 0.03) return@mapNotNull null
+            val center = CalibratedProjection.projectToView(
+                viewProjection,
+                objectValue.pose.position,
+                transform,
+            ) ?: return@mapNotNull null
+            val distance = hypot(center.x - viewX.toDouble(), center.y - viewY.toDouble())
+            val halfWidth = objectValue.dimensions.x * objectValue.scale.x * 0.5
+            val halfHeight = objectValue.dimensions.y * objectValue.scale.y * 0.5
+            val worldRadius = hypot(halfWidth, halfHeight)
+            val projectedRadius = worldRadius * focalPixels * imageToViewScale / pointCamera.z
+            val hitRadius = (projectedRadius * 0.75 + minimumRadiusPx * 0.25)
+                .coerceAtLeast(minimumRadiusPx)
+                .coerceAtMost(maxRadius)
+            if (distance <= hitRadius) objectValue.id to distance else null
+        }.minByOrNull { it.second }?.first
+    }
 
     private fun drawCameraBackground() {
         val info = cameraInfo
@@ -261,7 +310,13 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         drawMesh(vertices, colors, multiply4(projection, view), GLES20.GL_POINTS)
     }
 
-    private fun drawObject(objectValue: SpatialObject, projection: FloatArray, view: FloatArray, confidence: Double) {
+    private fun drawObject(
+        objectValue: SpatialObject,
+        projection: FloatArray,
+        view: FloatArray,
+        confidence: Double,
+        selected: Boolean,
+    ) {
         val halfSize = if (objectValue.kind == SpatialObjectKind.CUBE) 0.5 else 1.0
         val model = modelMatrix(
             objectValue.pose,
@@ -272,8 +327,8 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         val mvp = multiply4(projection, multiply4(view, model))
         val alpha = (0.45 + confidence * 0.55).toFloat().coerceIn(0.45f, 1f)
         val (vertices, colors) = when (objectValue.kind) {
-            SpatialObjectKind.CUBE -> cubeMesh(alpha)
-            SpatialObjectKind.PANEL -> panelMesh(alpha)
+            SpatialObjectKind.CUBE -> cubeMesh(alpha, selected)
+            SpatialObjectKind.PANEL -> panelMesh(alpha, selected)
         }
         drawMesh(vertices, colors, mvp, GLES20.GL_TRIANGLES)
     }
@@ -304,7 +359,7 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         repeat(2) { colors.addAll(listOf(r, g, b, a)) }
     }
 
-    private fun cubeMesh(alpha: Float): Pair<FloatArray, FloatArray> {
+    private fun cubeMesh(alpha: Float, selected: Boolean): Pair<FloatArray, FloatArray> {
         val faces = listOf(
             floatArrayOf(-1f, -1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, -1f, -1f, -1f, 1f, 1f, -1f, -1f, 1f, -1f),
             floatArrayOf(-1f, -1f, 1f, 1f, 1f, 1f, 1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, 1f, 1f, 1f, 1f),
@@ -315,25 +370,33 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         )
         val vertices = faces.flatMap { face -> face.asList() }.toFloatArray()
         val colors = ArrayList<Float>(36 * 4)
-        val shades = listOf(
-            floatArrayOf(0.15f, 0.83f, 0.72f), floatArrayOf(0.11f, 0.62f, 0.76f),
-            floatArrayOf(0.16f, 0.72f, 0.55f), floatArrayOf(0.24f, 0.54f, 0.82f),
-            floatArrayOf(0.12f, 0.66f, 0.78f), floatArrayOf(0.30f, 0.80f, 0.67f),
-        )
+        val shades = if (selected) {
+            listOf(
+                floatArrayOf(1.00f, 0.82f, 0.24f), floatArrayOf(0.98f, 0.62f, 0.12f),
+                floatArrayOf(1.00f, 0.72f, 0.18f), floatArrayOf(0.94f, 0.48f, 0.10f),
+                floatArrayOf(1.00f, 0.88f, 0.34f), floatArrayOf(0.90f, 0.58f, 0.14f),
+            )
+        } else {
+            listOf(
+                floatArrayOf(0.15f, 0.83f, 0.72f), floatArrayOf(0.11f, 0.62f, 0.76f),
+                floatArrayOf(0.16f, 0.72f, 0.55f), floatArrayOf(0.24f, 0.54f, 0.82f),
+                floatArrayOf(0.12f, 0.66f, 0.78f), floatArrayOf(0.30f, 0.80f, 0.67f),
+            )
+        }
         shades.forEach { color -> repeat(6) { colors.addAll(listOf(color[0], color[1], color[2], alpha)) } }
         return vertices to colors.toFloatArray()
     }
 
-    private fun panelMesh(alpha: Float): Pair<FloatArray, FloatArray> {
+    private fun panelMesh(alpha: Float, selected: Boolean): Pair<FloatArray, FloatArray> {
         val vertices = floatArrayOf(
             -0.5f, -0.5f, 0f, 0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f,
             -0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f, -0.5f, 0.5f, 0f,
         )
         val colors = FloatArray(24).also { values ->
             for (i in 0 until 6) {
-                values[i * 4] = 0.23f
-                values[i * 4 + 1] = 0.70f
-                values[i * 4 + 2] = 0.92f
+                values[i * 4] = if (selected) 0.98f else 0.23f
+                values[i * 4 + 1] = if (selected) 0.76f else 0.70f
+                values[i * 4 + 2] = if (selected) 0.22f else 0.92f
                 values[i * 4 + 3] = alpha * 0.72f
             }
         }

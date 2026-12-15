@@ -92,6 +92,31 @@ class WorkspaceStateTest {
     }
 
     @Test
+    fun deletingObjectsRemovesAnchorsAndClearsOnlyMatchingSelection() {
+        val workspace = WorkspaceState()
+        val first = workspace.createObject(SpatialObjectKind.CUBE, RigidPose.IDENTITY, 1L)!!
+        val second = workspace.createObject(
+            SpatialObjectKind.PANEL,
+            RigidPose(Vec3(0.0, 0.0, 2.0), Quaternion.IDENTITY),
+            2L,
+        )!!
+        assertEquals(second.id, workspace.snapshot().selectedObjectId)
+
+        val deleteFirst = workspace.apply(envelope(WorkspaceCommand.DeleteObject(first.id), "delete-first"))
+        assertTrue(deleteFirst.accepted)
+        assertEquals(listOf(second.id), deleteFirst.snapshot.objects.map { it.id })
+        assertEquals(listOf(second.anchorId), deleteFirst.snapshot.anchors.map { it.id })
+        assertEquals(second.id, deleteFirst.snapshot.selectedObjectId)
+
+        val deleteSelected = workspace.apply(envelope(WorkspaceCommand.DeleteObject(second.id), "delete-second"))
+        assertTrue(deleteSelected.accepted)
+        assertTrue(deleteSelected.snapshot.objects.isEmpty())
+        assertTrue(deleteSelected.snapshot.anchors.isEmpty())
+        assertNull(deleteSelected.snapshot.selectedObjectId)
+        assertFalse(workspace.apply(envelope(WorkspaceCommand.DeleteObject("missing"), "delete-missing")).accepted)
+    }
+
+    @Test
     fun anchorTrackingStatusFollowsExplicitTrackerState() {
         val workspace = WorkspaceState()
         workspace.createObject(SpatialObjectKind.CUBE, RigidPose.IDENTITY, 1L)

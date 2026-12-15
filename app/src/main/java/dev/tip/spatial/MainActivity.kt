@@ -26,8 +26,12 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import dev.tip.core.math.Quaternion
+import dev.tip.core.math.RayPlaneIntersection
 import dev.tip.core.math.RigidPose
+import dev.tip.core.math.Vec3
 import dev.tip.core.tracking.PoseHistory
+import dev.tip.core.tracking.TrackingState
 import dev.tip.core.workspace.AgentCommandEnvelope
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceCommand
@@ -41,9 +45,14 @@ import dev.tip.spatial.sensors.MotionSensorEngine
 import dev.tip.spatial.tracking.TrackerDiagnostics
 import dev.tip.spatial.tracking.TrackingCoordinator
 import java.util.Locale
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.atan2
 import kotlin.math.hypot
 
 class MainActivity : Activity(), Camera2Engine.Listener {
+    private enum class InteractionMode { PLACE, SELECT }
+
     private lateinit var glView: SpatialGlView
     private lateinit var diagnosticsText: TextView
     private lateinit var modeText: TextView
@@ -72,9 +81,24 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     @Volatile private var isResumed = false
     @Volatile private var openingCamera = false
     @Volatile private var objectMode = SpatialObjectKind.CUBE
+    private var interactionMode = InteractionMode.PLACE
+    private var selectedObjectId: String? = null
+    private var selectedText: TextView? = null
 
     private var downX = 0f
     private var downY = 0f
+    private var gestureObjectId: String? = null
+    private var gestureStartHitId: String? = null
+    private var gestureMoved = false
+    private var gestureHandled = false
+    private var gesturePlanePoint = Vec3.ZERO
+    private var gesturePlaneNormal = Vec3.UNIT_Z
+    private var gestureGrabOffset = Vec3.ZERO
+    private var gestureStartPose: RigidPose? = null
+    private var gestureStartScale: Vec3? = null
+    private var gesturePinchDistance = 0.0
+    private var gesturePinchAngle = 0.0
+    private var gestureRotationAxis = Vec3.UNIT_Z
     private var cpuSampleTimeMs = 0L
     private var cpuSampleElapsedMs = 0L
     private var cpuPercent: Double? = null
@@ -145,6 +169,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         glView.onResume()
         sensorEngine.start()
+        refreshWorkspaceUi()
         maybeOpenCamera()
     }
 
@@ -179,6 +204,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         cameraEngine.close()
         sensorEngine.stop()
         trackingCoordinator.reinitialize()
+        refreshWorkspaceUi()
         cameraInfo = null
         glView.spatialRenderer.setCameraInfo(null)
         glView.onPause()
@@ -203,6 +229,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         openingCamera = false
         glView.spatialRenderer.setCameraInfo(info)
         trackingCoordinator.configure(info)
+        refreshWorkspaceUi()
         refreshDiagnosticsText()
     }
 
@@ -258,20 +285,41 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         modeText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 11f
-            text = "Tap the camera view to place a ${objectMode.name.lowercase()} · map units are arbitrary"
             gravity = Gravity.CENTER
-            setPadding(dp(4), dp(2), dp(4), dp(6))
+            setPadding(dp(4), dp(2), dp(4), dp(3))
         }
         toolbar.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        val buttons = LinearLayout(this).apply {
+        selectedText = TextView(this).apply {
+            setTextColor(0xFFB8C5CE.toInt())
+            textSize = 10f
+            gravity = Gravity.CENTER
+            setPadding(dp(4), 0, dp(4), dp(4))
+        }
+        toolbar.addView(selectedText, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+
+        val workflowButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        buttons.addView(actionButton("Cube") { setObjectMode(SpatialObjectKind.CUBE) }, weightParams())
-        buttons.addView(actionButton("Panel") { setObjectMode(SpatialObjectKind.PANEL) }, weightParams())
-        buttons.addView(actionButton("Clear") { clearWorkspace() }, weightParams())
-        buttons.addView(actionButton("Reinitialize") { trackingCoordinator.reinitialize(); refreshDiagnosticsText() }, weightParams())
-        toolbar.addView(buttons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        workflowButtons.addView(actionButton("Place") { setInteractionMode(InteractionMode.PLACE) }, weightParams())
+        workflowButtons.addView(actionButton("Select / move") { setInteractionMode(InteractionMode.SELECT) }, weightParams())
+        workflowButtons.addView(actionButton("Delete") { deleteSelectedObject() }, weightParams())
+        workflowButtons.addView(actionButton("Clear") { clearWorkspace() }, weightParams())
+        toolbar.addView(workflowButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+
+        val objectButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        objectButtons.addView(actionButton("Cube") { setObjectMode(SpatialObjectKind.CUBE) }, weightParams())
+        objectButtons.addView(actionButton("Panel") { setObjectMode(SpatialObjectKind.PANEL) }, weightParams())
+        objectButtons.addView(actionButton("Smaller") { resizeSelectedObject(0.85) }, weightParams())
+        objectButtons.addView(actionButton("Larger") { resizeSelectedObject(1.18) }, weightParams())
+        objectButtons.addView(actionButton("Rotate −") { rotateSelectedObject(-15.0) }, weightParams())
+        objectButtons.addView(actionButton("Rotate +") { rotateSelectedObject(15.0) }, weightParams())
+        objectButtons.addView(actionButton("Reinit") { reinitializeTracking() }, weightParams())
+        toolbar.addView(objectButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        refreshWorkspaceUi()
         val toolbarParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         toolbarParams.setMargins(dp(10), dp(8), dp(10), dp(10))
         root.addView(toolbar, toolbarParams)
@@ -290,23 +338,105 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         setMargins(dp(3), 0, dp(3), 0)
     }
 
+    private fun setInteractionMode(mode: InteractionMode) {
+        interactionMode = mode
+        refreshWorkspaceUi()
+    }
+
     private fun setObjectMode(kind: SpatialObjectKind) {
         objectMode = kind
-        modeText.text = "Tap the camera view to place a ${kind.name.lowercase()} · map units are arbitrary"
+        interactionMode = InteractionMode.PLACE
+        refreshWorkspaceUi()
+    }
+
+    private fun refreshWorkspaceUi() {
+        if (!::modeText.isInitialized || !::workspace.isInitialized) return
+        val snapshot = workspace.snapshot()
+        selectedObjectId = snapshot.selectedObjectId
+        val selected = snapshot.objects.firstOrNull { it.id == selectedObjectId }
+        modeText.text = when (interactionMode) {
+            InteractionMode.PLACE -> "PLACE · tap empty space to add a ${objectMode.name.lowercase()} · units are arbitrary"
+            InteractionMode.SELECT -> "SELECT / MOVE · tap an object, drag to move, pinch to resize, twist to rotate"
+        }
+        selectedText?.text = selected?.let {
+            "Selected: ${it.name} · ${it.kind.name.lowercase()} · scale " +
+                "${format("%.2f", it.scale.x)} × ${format("%.2f", it.scale.y)} × ${format("%.2f", it.scale.z)}"
+        } ?: "${snapshot.objects.size} object${if (snapshot.objects.size == 1) "" else "s"} · tap an object to select it"
         glView.requestRender()
     }
 
-    private fun clearWorkspace() {
-        val now = SystemClock.elapsedRealtimeNanos().coerceAtLeast(1L)
-        workspace.apply(
-            AgentCommandEnvelope(
-                WORKSPACE_PROTOCOL_VERSION,
-                "local-clear-$now",
-                now,
-                WorkspaceCommand.ClearWorkspace,
-            ),
+    private fun selectObject(objectId: String?) {
+        val result = workspace.selectObject(objectId)
+        if (!result.accepted) return
+        selectedObjectId = result.snapshot.selectedObjectId
+        refreshWorkspaceUi()
+    }
+
+    private fun commandEnvelope(command: WorkspaceCommand) = AgentCommandEnvelope(
+        protocolVersion = WORKSPACE_PROTOCOL_VERSION,
+        requestId = "local-${UUID.randomUUID()}",
+        issuedAtNs = SystemClock.elapsedRealtimeNanos().coerceAtLeast(1L),
+        command = command,
+    )
+
+    private fun applyWorkspaceCommand(command: WorkspaceCommand): Boolean {
+        val result = workspace.apply(commandEnvelope(command))
+        if (result.accepted) {
+            selectedObjectId = result.snapshot.selectedObjectId
+            glView.requestRender()
+        }
+        return result.accepted
+    }
+
+    private fun deleteSelectedObject() {
+        val id = workspace.snapshot().selectedObjectId
+        if (id == null) {
+            Toast.makeText(this, "Select an object first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!applyWorkspaceCommand(WorkspaceCommand.DeleteObject(id))) {
+            Toast.makeText(this, "Could not delete the selected object", Toast.LENGTH_SHORT).show()
+        }
+        refreshWorkspaceUi()
+    }
+
+    private fun resizeSelectedObject(factor: Double) {
+        val selected = workspace.snapshot().objects.firstOrNull { it.id == workspace.snapshot().selectedObjectId }
+        if (selected == null) {
+            Toast.makeText(this, "Select an object to resize", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val scale = Vec3(
+            (selected.scale.x * factor).coerceIn(0.05, 20.0),
+            (selected.scale.y * factor).coerceIn(0.05, 20.0),
+            (selected.scale.z * factor).coerceIn(0.05, 20.0),
         )
-        glView.requestRender()
+        if (applyWorkspaceCommand(WorkspaceCommand.ResizeObject(selected.id, scale))) refreshWorkspaceUi()
+    }
+
+    private fun rotateSelectedObject(degrees: Double) {
+        val snapshot = workspace.snapshot()
+        val selected = snapshot.objects.firstOrNull { it.id == snapshot.selectedObjectId }
+        if (selected == null) {
+            Toast.makeText(this, "Select an object to rotate", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val viewOrientation = glView.spatialRenderer.currentPose()?.pose?.orientation ?: selected.pose.orientation
+        val worldForward = viewOrientation.rotate(Vec3.UNIT_Z).normalized()
+        val delta = Quaternion.fromAxisAngle(worldForward, degrees * PI / 180.0)
+        val updated = selected.pose.copy(orientation = (delta * selected.pose.orientation).normalized())
+        if (applyWorkspaceCommand(WorkspaceCommand.MoveObject(selected.id, updated))) refreshWorkspaceUi()
+    }
+
+    private fun clearWorkspace() {
+        applyWorkspaceCommand(WorkspaceCommand.ClearWorkspace)
+        refreshWorkspaceUi()
+        refreshDiagnosticsText()
+    }
+
+    private fun reinitializeTracking() {
+        trackingCoordinator.reinitialize()
+        refreshWorkspaceUi()
         refreshDiagnosticsText()
     }
 
@@ -315,23 +445,170 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
                 downY = event.y
+                gestureMoved = false
+                gestureHandled = false
+                gestureStartHitId = glView.spatialRenderer.hitTestObject(event.x, event.y, dp(26).toDouble())
+                gestureObjectId = if (interactionMode == InteractionMode.SELECT) gestureStartHitId else null
+                gestureStartPose = null
+                gestureStartScale = null
+                if (gestureObjectId != null) {
+                    beginObjectGesture(gestureObjectId!!, event.x, event.y)
+                } else if (gestureStartHitId != null) {
+                    selectObject(gestureStartHitId)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2 && gestureObjectId != null) beginPinchGesture(event)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val id = gestureObjectId
+                if (id != null && event.pointerCount >= 2) {
+                    updatePinchGesture(event, id)
+                    return true
+                }
+                if (id != null) {
+                    val movement = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                    if (movement > dp(7).toDouble()) gestureMoved = true
+                    if (gestureMoved) {
+                        moveObjectWithPointer(id, event.x, event.y)
+                        gestureHandled = true
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                gestureMoved = true
+                gestureHandled = true
+                gestureObjectId = null
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 val movement = hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
-                if (movement <= dp(18).toDouble()) placeObjectAt(event.x, event.y)
+                if (!gestureHandled && movement <= dp(18).toDouble()) {
+                    if (gestureStartHitId != null) {
+                        selectObject(gestureStartHitId)
+                    } else if (interactionMode == InteractionMode.PLACE) {
+                        placeObjectAt(event.x, event.y)
+                    } else {
+                        selectObject(null)
+                    }
+                } else if (gestureStartHitId != null) {
+                    refreshWorkspaceUi()
+                }
+                finishSceneGesture()
                 return true
             }
-            MotionEvent.ACTION_CANCEL -> return true
+            MotionEvent.ACTION_CANCEL -> {
+                finishSceneGesture()
+                return true
+            }
             else -> return true
         }
+    }
+
+    private fun beginObjectGesture(objectId: String, viewX: Float, viewY: Float) {
+        val selected = workspace.snapshot().objects.firstOrNull { it.id == objectId } ?: return
+        selectObject(objectId)
+        val sample = glView.spatialRenderer.currentPose() ?: return
+        gestureStartPose = selected.pose
+        gestureStartScale = selected.scale
+        gesturePlanePoint = selected.pose.position
+        gesturePlaneNormal = sample.pose.orientation.rotate(Vec3.UNIT_Z).normalized()
+        val ray = worldRayAt(viewX, viewY)
+        val hit = ray?.let {
+            RayPlaneIntersection.intersect(it.first, it.second, gesturePlanePoint, gesturePlaneNormal)
+        }
+        gestureGrabOffset = hit?.let { selected.pose.position - it } ?: Vec3.ZERO
+    }
+
+    private fun moveObjectWithPointer(objectId: String, viewX: Float, viewY: Float) {
+        val startPose = gestureStartPose ?: return
+        val ray = worldRayAt(viewX, viewY) ?: return
+        val point = RayPlaneIntersection.intersect(ray.first, ray.second, gesturePlanePoint, gesturePlaneNormal) ?: return
+        val updated = startPose.copy(position = point + gestureGrabOffset)
+        applyWorkspaceCommand(WorkspaceCommand.MoveObject(objectId, updated))
+    }
+
+    private fun worldRayAt(viewX: Float, viewY: Float): Pair<Vec3, Vec3>? {
+        val info = cameraInfo ?: return null
+        val sample = glView.spatialRenderer.currentPose()?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        val pixel = glView.spatialRenderer.imagePixelForView(viewX, viewY) ?: return null
+        val direction = sample.pose.orientation.rotate(info.intrinsics.rayForPixel(pixel)).normalized()
+        if (!direction.isFinite() || direction.norm() <= 1e-9) return null
+        return sample.pose.position to direction
+    }
+
+    private fun beginPinchGesture(event: MotionEvent) {
+        val id = gestureObjectId ?: return
+        val current = workspace.snapshot().objects.firstOrNull { it.id == id } ?: return
+        val distance = pointerDistance(event)
+        if (distance <= 1.0) return
+        gesturePinchDistance = distance
+        gesturePinchAngle = pointerAngle(event)
+        gestureStartScale = current.scale
+        gestureStartPose = current.pose
+        gestureRotationAxis = (glView.spatialRenderer.currentPose()?.pose?.orientation ?: current.pose.orientation)
+            .rotate(Vec3.UNIT_Z).normalized()
+        gestureMoved = true
+        gestureHandled = true
+    }
+
+    private fun updatePinchGesture(event: MotionEvent, objectId: String) {
+        val startScale = gestureStartScale ?: return
+        val startPose = gestureStartPose ?: return
+        if (gesturePinchDistance <= 1.0) return
+        val current = workspace.snapshot().objects.firstOrNull { it.id == objectId } ?: return
+        val ratio = (pointerDistance(event) / gesturePinchDistance).coerceIn(0.2, 5.0)
+        val scale = Vec3(
+            (startScale.x * ratio).coerceIn(0.05, 20.0),
+            (startScale.y * ratio).coerceIn(0.05, 20.0),
+            (startScale.z * ratio).coerceIn(0.05, 20.0),
+        )
+        val deltaAngle = normalizeRadians(pointerAngle(event) - gesturePinchAngle)
+        val turn = Quaternion.fromAxisAngle(gestureRotationAxis, deltaAngle)
+        val pose = RigidPose(current.pose.position, (turn * startPose.orientation).normalized())
+        applyWorkspaceCommand(WorkspaceCommand.ResizeObject(objectId, scale))
+        applyWorkspaceCommand(WorkspaceCommand.MoveObject(objectId, pose))
+    }
+
+    private fun pointerDistance(event: MotionEvent): Double = hypot(
+        (event.getX(1) - event.getX(0)).toDouble(),
+        (event.getY(1) - event.getY(0)).toDouble(),
+    )
+
+    private fun pointerAngle(event: MotionEvent): Double = atan2(
+        (event.getY(1) - event.getY(0)).toDouble(),
+        (event.getX(1) - event.getX(0)).toDouble(),
+    )
+
+    private fun normalizeRadians(value: Double): Double {
+        var angle = value
+        while (angle > PI) angle -= 2.0 * PI
+        while (angle < -PI) angle += 2.0 * PI
+        return angle
+    }
+
+    private fun finishSceneGesture() {
+        gestureObjectId = null
+        gestureStartHitId = null
+        gestureStartPose = null
+        gestureStartScale = null
+        gesturePinchDistance = 0.0
+        gestureMoved = false
+        gestureHandled = false
+        refreshWorkspaceUi()
     }
 
     private fun placeObjectAt(viewX: Float, viewY: Float) {
         val info = cameraInfo
         val sample = glView.spatialRenderer.currentPose()
-        if (info == null || sample == null || !sample.positionValid || !sample.orientationValid) {
-            Toast.makeText(this, "Place objects after the tracker reports TRACKING", Toast.LENGTH_SHORT).show()
+        val trackerState = trackerDiagnostics?.status?.state
+        if (info == null || sample == null || !sample.positionValid || !sample.orientationValid ||
+            trackerState != TrackingState.TRACKING
+        ) {
+            Toast.makeText(this, "Wait for camera tracking to reach TRACKING before placing objects", Toast.LENGTH_SHORT).show()
             return
         }
         val pixel = glView.spatialRenderer.imagePixelForView(viewX, viewY)
@@ -348,8 +625,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         if (placed == null) {
             Toast.makeText(this, "Could not create the workspace object", Toast.LENGTH_SHORT).show()
         } else {
-            modeText.text = "Placed ${objectMode.name.lowercase()} at 1.0 arbitrary map unit · tap to add more"
-            glView.requestRender()
+            selectedObjectId = placed.id
+            refreshWorkspaceUi()
         }
     }
 

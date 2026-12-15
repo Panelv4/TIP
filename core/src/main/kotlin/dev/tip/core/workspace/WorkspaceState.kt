@@ -20,6 +20,7 @@ class WorkspaceState {
             is WorkspaceCommand.MoveObject -> move(command)
             is WorkspaceCommand.ResizeObject -> resize(command)
             is WorkspaceCommand.SelectObject -> select(command)
+            is WorkspaceCommand.DeleteObject -> delete(command)
             is WorkspaceCommand.GroupObjects -> group(command)
             WorkspaceCommand.ClearWorkspace -> {
                 objects.clear()
@@ -111,8 +112,8 @@ class WorkspaceState {
     private fun move(command: WorkspaceCommand.MoveObject): String? {
         val objectValue = objects[command.objectId] ?: return null
         if (!command.pose.isFinite()) return null
-        objects[command.objectId] = objectValue.copy(pose = command.pose)
         val anchor = anchors[objectValue.anchorId] ?: return null
+        objects[command.objectId] = objectValue.copy(pose = command.pose)
         anchors[objectValue.anchorId] = anchor.copy(pose = command.pose)
         return "Moved ${command.objectId}"
     }
@@ -129,6 +130,20 @@ class WorkspaceState {
         if (command.objectId != null && command.objectId !in objects) return null
         selectedObjectId = command.objectId
         return if (command.objectId == null) "Selection cleared" else "Selected ${command.objectId}"
+    }
+
+    private fun delete(command: WorkspaceCommand.DeleteObject): String? {
+        val objectValue = objects[command.objectId] ?: return null
+        val anchor = anchors[objectValue.anchorId] ?: return null
+        objects.remove(command.objectId)
+        val remainingObjectIds = anchor.associatedObjectIds - command.objectId
+        if (remainingObjectIds.isEmpty()) {
+            anchors.remove(anchor.id)
+        } else {
+            anchors[anchor.id] = anchor.copy(associatedObjectIds = remainingObjectIds)
+        }
+        if (selectedObjectId == command.objectId) selectedObjectId = null
+        return "Deleted ${command.objectId}"
     }
 
     private fun group(command: WorkspaceCommand.GroupObjects): String? {

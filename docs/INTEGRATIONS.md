@@ -33,6 +33,7 @@ Supported command model:
 - `select_object(object_id | null)`
 - `move_object(object_id, pose)`
 - `resize_object(object_id, positive_scale)`
+- `delete_object(object_id)`
 - `group_objects(group_id, object_ids)`
 - `clear_workspace`
 - `query_workspace` is a read operation returning protocol/frame version, objects, anchors and selection.
@@ -41,7 +42,7 @@ The in-process `WorkspaceState` validates protocol version, IDs, finite values, 
 
 ## Hand input provider
 
-`HandTrackingProvider` is the replaceable source boundary. A `HandFrame` includes capture timestamp, sequence, provider-neutral tracking status, explicit `CoordinateFrameMetadata` (frame ID/version/units/description), per-landmark identity/coordinates/optional depth/confidence/visibility. Consumers must transform source coordinates explicitly to TIP's session frame; timestamps and coordinate frame must not be guessed. No hand tracker is bundled in V0.1. Touch stays the available object-placement control.
+`HandTrackingProvider` is the replaceable source boundary. A `HandFrame` includes capture timestamp, sequence, provider-neutral tracking status, explicit `CoordinateFrameMetadata` (frame ID/version/units/description), per-landmark identity/coordinates/optional depth/confidence/visibility. Consumers must transform source coordinates explicitly to TIP's session frame; timestamps and coordinate frame must not be guessed. No hand tracker is bundled in V0.1. Touch remains the available placement and direct-manipulation input (select, drag, resize, rotate, delete).
 
 ## CRADEL / HandTrace boundaries
 
