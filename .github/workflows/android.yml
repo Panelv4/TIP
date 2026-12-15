@@ -23,7 +23,21 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v6
       - name: Unit tests and debug APK
-        run: ./gradlew --no-daemon test :app:assembleDebug
+        shell: bash
+        run: |
+          set +e
+          ./gradlew --no-daemon test :app:assembleDebug --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/tip-gradle.log"
+          result=${PIPESTATUS[0]}
+          if [ "$result" -ne 0 ]; then
+            python3 - "$RUNNER_TEMP/tip-gradle.log" <<'PY'
+          from pathlib import Path
+          import sys
+          tail = "\\n".join(Path(sys.argv[1]).read_text(errors="replace").splitlines()[-40:])
+          escaped = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+          print(f"::error title=Gradle failure::{escaped}")
+          PY
+            exit "$result"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: tip-debug-apk
