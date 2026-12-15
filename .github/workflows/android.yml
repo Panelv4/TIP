@@ -13,18 +13,40 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4.0.4
       - name: Install Android SDK platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Unit tests and debug APK
-        run: ./gradlew --no-daemon test :app:assembleDebug
-      - uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          set +e
+          ./gradlew --no-daemon test :app:assembleDebug --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/tip-gradle.log"
+          result=${PIPESTATUS[0]}
+          if [ "$result" -ne 0 ]; then
+            python3 - "$RUNNER_TEMP/tip-gradle.log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          diagnostic_indexes = set()
+          for index, line in enumerate(lines):
+              if re.search(r"(^e: |error:|Unresolved reference|Type mismatch|Expecting )", line, re.I):
+                  diagnostic_indexes.update(range(max(0, index - 1), min(len(lines), index + 12)))
+          diagnostics = [lines[index] for index in sorted(diagnostic_indexes)]
+          selected = diagnostics[-160:] + ["--- Gradle log tail ---"] + lines[-25:]
+          tail = "\\n".join(selected)
+          escaped = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+          print(f"::error title=Gradle failure::{escaped}")
+          PY
+            exit "$result"
+          fi
+      - uses: actions/upload-artifact@v7
         with:
           name: tip-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
