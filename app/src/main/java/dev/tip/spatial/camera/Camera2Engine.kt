@@ -3,6 +3,7 @@ package dev.tip.spatial.camera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -13,7 +14,6 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
-import android.media.ImageFormat
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler

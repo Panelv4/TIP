@@ -34,8 +34,12 @@ jobs:
           import re
           import sys
           lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
-          diagnostics = [line for line in lines if re.search(r"(^e: |error:|What went wrong|^FAILURE:|Unresolved reference|Type mismatch|Expecting )", line, re.I)]
-          selected = diagnostics[-40:] + ["--- Gradle log tail ---"] + lines[-25:]
+          diagnostic_indexes = set()
+          for index, line in enumerate(lines):
+              if re.search(r"(^e: |error:|Unresolved reference|Type mismatch|Expecting )", line, re.I):
+                  diagnostic_indexes.update(range(max(0, index - 1), min(len(lines), index + 12)))
+          diagnostics = [lines[index] for index in sorted(diagnostic_indexes)]
+          selected = diagnostics[-160:] + ["--- Gradle log tail ---"] + lines[-25:]
           tail = "\\n".join(selected)
           escaped = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
           print(f"::error title=Gradle failure::{escaped}")

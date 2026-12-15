@@ -115,7 +115,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         glView.spatialRenderer.setWorkspace(workspace)
         glView.spatialRenderer.setPoseHistory(poseHistory)
         glView.spatialRenderer.setMapPoints(emptyList())
-        glView.setCameraSurfaceListener { texture ->
+        glView.spatialRenderer.setCameraSurfaceListener { texture ->
             surfaceTexture = texture
             runOnUiThread { maybeOpenCamera() }
         }

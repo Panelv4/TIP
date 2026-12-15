@@ -279,7 +279,7 @@ class OpenCvVisualOdometry(
                     message = if (positionValid) "Local-map PnP pose valid; scale remains arbitrary" else "PnP returned a non-finite pose"
                     val inlierIndexValues = IntArray(pnpInliers)
                     inlierIndices.get(0, 0, inlierIndexValues)
-                    usedCurrentFeatures = inlierIndexValues.mapNotNull { index ->
+                    usedCurrentFeatures = inlierIndexValues.toList().mapNotNull { index ->
                         uniqueMatches.getOrNull(index)?.trainIdx
                     }.toSet()
                 } else {
@@ -384,6 +384,7 @@ class OpenCvVisualOdometry(
                 Calib3d.RANSAC,
                 0.999,
                 max(1.5 / intrinsics.fx, 1.5 / intrinsics.fy),
+                1000,
                 essentialMask,
             )
             essential = essentialMatrix
