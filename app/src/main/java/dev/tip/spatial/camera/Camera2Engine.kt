@@ -26,6 +26,7 @@ import dev.tip.core.tracking.CameraTimestampDomain
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.ln
 
 /** Camera2 capture, runtime capability inspection, and efficient luma-frame delivery. */
 class Camera2Engine(
@@ -82,6 +83,16 @@ class Camera2Engine(
                 }
                 val size = chooseOutputSize(streamMap, targetRawAspect)
                 surfaceTexture.setDefaultBufferSize(size.width, size.height)
+                val rotateAndCropModes = if (Build.VERSION.SDK_INT >= 31) {
+                    characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_ROTATE_AND_CROP_MODES)?.toList().orEmpty()
+                } else {
+                    emptyList()
+                }
+                // TIP applies the sensor/display rotation in its shared image-to-view transform.
+                // Disable HAL auto-rotation/cropping where supported to avoid applying it twice.
+                val rotateAndCropMode = if (
+                    rotateAndCropModes.contains(CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+                ) CaptureRequest.SCALER_ROTATE_AND_CROP_NONE else null
                 val distortionModes = if (Build.VERSION.SDK_INT >= 28) {
                     characteristics.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.toList().orEmpty()
                 } else {
@@ -124,13 +135,19 @@ class Camera2Engine(
                     CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY -> "HIGH_QUALITY"
                     else -> if (Build.VERSION.SDK_INT >= 28) "default / unavailable" else "not exposed"
                 }
+                val rotateAndCropName = when (rotateAndCropMode) {
+                    CaptureRequest.SCALER_ROTATE_AND_CROP_NONE -> "NONE"
+                    else -> if (Build.VERSION.SDK_INT >= 31) "default / unavailable" else "not exposed"
+                }
                 val runtimeInfo = CameraRuntimeInfo(
                     cameraId = cameraId,
                     outputSize = size,
                     sensorOrientationDegrees = sensorOrientation,
+                    displayRotationDegrees = displayRotationDegrees,
                     relativeDisplayRotationDegrees = relativeRotation,
                     timestampDomain = timestampDomain,
                     distortionCorrectionMode = distortionCorrectionName,
+                    rotateAndCropMode = rotateAndCropName,
                     intrinsics = modelSelection.intrinsics,
                     hardwareLevel = hardwareLevel,
                     autofocusAvailable = focusModes.any { it != CaptureRequest.CONTROL_AF_MODE_OFF },
@@ -154,6 +171,7 @@ class Camera2Engine(
                             modelSelection.cropRegion,
                             fpsRange,
                             distortionCorrectionMode,
+                            rotateAndCropMode,
                             runtimeInfo,
                             generation,
                         )
@@ -203,6 +221,7 @@ class Camera2Engine(
         crop: Rect,
         fpsRange: Range<Int>?,
         distortionCorrectionMode: Int?,
+        rotateAndCropMode: Int?,
         runtimeInfo: CameraRuntimeInfo,
         generation: Int,
     ) {
@@ -231,6 +250,9 @@ class Camera2Engine(
                             set(CaptureRequest.SCALER_CROP_REGION, crop)
                             if (Build.VERSION.SDK_INT >= 28) {
                                 distortionCorrectionMode?.let { set(CaptureRequest.DISTORTION_CORRECTION_MODE, it) }
+                            }
+                            if (Build.VERSION.SDK_INT >= 31) {
+                                rotateAndCropMode?.let { set(CaptureRequest.SCALER_ROTATE_AND_CROP, it) }
                             }
                             fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
@@ -313,11 +335,14 @@ class Camera2Engine(
             .ifEmpty { yuv.filter { maxOf(it.width, it.height) <= 1280 } }
             .ifEmpty { yuv }
         if (compatible.isEmpty()) throw IllegalStateException("No YUV_420_888 output sizes are reported")
-        val targetArea = 640.0 * 480.0
+        val preferredArea = 640.0 * 480.0
         return compatible.minByOrNull { size ->
+            val area = size.width.toDouble() * size.height
             val aspect = size.width.toDouble() / size.height
-            val aspectCost = abs(aspect - targetAspect) * 1.5
-            val areaCost = abs(size.width.toDouble() * size.height - targetArea) / targetArea * 0.1
+            val aspectCost = abs(ln(aspect / targetAspect))
+            // Penalize undersized modes strongly enough that a tiny exact-aspect stream such as
+            // 160x96 cannot beat a useful 640x360/640x480 preview and VO input.
+            val areaCost = abs(ln(area / preferredArea)) * 0.35
             aspectCost + areaCost
         } ?: throw IllegalStateException("No usable camera output size")
     }

@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Build
 import android.os.PowerManager
@@ -53,6 +54,15 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private lateinit var trackingCoordinator: TrackingCoordinator
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val displayManager by lazy { getSystemService(Context.DISPLAY_SERVICE) as DisplayManager }
+    private var displayListenerRegistered = false
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (::glView.isInitialized && glView.display?.displayId == displayId) updateCameraRotation()
+        }
+    }
     @Volatile private var trackerDiagnostics: TrackerDiagnostics? = null
     @Volatile private var cameraError: String? = null
     @Volatile private var cameraInfo: CameraRuntimeInfo? = null
@@ -129,6 +139,10 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     override fun onResume() {
         super.onResume()
         isResumed = true
+        if (!displayListenerRegistered) {
+            displayManager.registerDisplayListener(displayListener, mainHandler)
+            displayListenerRegistered = true
+        }
         glView.onResume()
         sensorEngine.start()
         maybeOpenCamera()
@@ -136,10 +150,19 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        updateCameraRotation()
+    }
+
+    private fun updateCameraRotation() {
         val current = cameraInfo ?: return
-        val rotation = ((current.sensorOrientationDegrees - glView.displayRotationDegrees()) % 360 + 360) % 360
-        if (rotation != current.relativeDisplayRotationDegrees) {
-            val updated = current.copy(relativeDisplayRotationDegrees = rotation)
+        if (!::glView.isInitialized) return
+        val displayRotation = glView.displayRotationDegrees()
+        val rotation = ((current.sensorOrientationDegrees - displayRotation) % 360 + 360) % 360
+        if (rotation != current.relativeDisplayRotationDegrees || displayRotation != current.displayRotationDegrees) {
+            val updated = current.copy(
+                displayRotationDegrees = displayRotation,
+                relativeDisplayRotationDegrees = rotation,
+            )
             cameraInfo = updated
             glView.spatialRenderer.setCameraInfo(updated)
             refreshDiagnosticsText()
@@ -147,6 +170,10 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     }
 
     override fun onPause() {
+        if (displayListenerRegistered) {
+            displayManager.unregisterDisplayListener(displayListener)
+            displayListenerRegistered = false
+        }
         isResumed = false
         openingCamera = false
         cameraEngine.close()
@@ -385,6 +412,11 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         val text = buildString {
             append("TIP 0.1  ·  ").append(status.state.name).append("  ·  conf ").append(format("%.2f", status.confidence))
             append("\nCamera: ").append(cameraText).append(" · target ").append(fpsRange)
+            append("\nCamera rotation: sensor ")
+                .append(camera?.sensorOrientationDegrees?.let { "${it}°" } ?: "—")
+                .append(" · display ").append(camera?.displayRotationDegrees?.let { "${it}°" } ?: "—")
+                .append(" · preview ").append(camera?.relativeDisplayRotationDegrees?.let { "${it}°" } ?: "—")
+                .append(" · HAL req ").append(camera?.rotateAndCropMode ?: "—")
             append("\nIntrinsics: ").append(calibration).append(if (camera?.intrinsics?.isApproximate == true) " (approximate)" else "")
             append("\nFPS  camera ").append(cameraFps).append(" · tracking ").append(trackingFps).append(" · render ").append(renderFps)
             append("\nFeatures ").append(status.features).append(" · matches ").append(status.matches)

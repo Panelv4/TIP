@@ -6,7 +6,8 @@ TIP is an independent Android spatial-computing prototype. It does not require C
 
 This repository establishes a Kotlin/Android Camera2 + SensorManager + OpenCV + OpenGL ES foundation:
 
-- Camera2 runtime capability query and timestamped YUV luma frames; camera preview and image analysis share a configured crop/stream size and report the lens-distortion correction mode.
+- Camera2 runtime capability query and timestamped YUV luma frames; preview and analysis share a configured crop/stream size. Resolution-aware size selection avoids tiny exact-aspect modes (such as 160×96) when a useful 640×360/640×480-class stream is available.
+- The preview applies sensor/display rotation once in a shared image-to-view transform and requests HAL rotate-and-crop `NONE` when supported. The HUD reports sensor, display, preview and HAL rotation values to diagnose device-specific orientation behavior.
 - Camera calibration metadata is used only when the HAL supports disabling distortion correction; Android's coefficient order is converted for OpenCV. Otherwise the focal-length estimate or centered-FOV fallback is explicitly marked approximate.
 - OpenCV ORB feature matching, RANSAC essential-matrix/recoverPose initialization, two-view triangulation and local-map PnP/RANSAC updates.
 - Timestamped gyro orientation prior when Camera2 and sensor clocks are explicitly comparable; runtime accelerometer/gyro/linear-acceleration inventory and diagnostics.
