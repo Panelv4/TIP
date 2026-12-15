@@ -1,0 +1,454 @@
+package dev.tip.spatial.render
+
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.os.SystemClock
+import dev.tip.core.camera.CalibratedProjection
+import dev.tip.core.camera.ImageToViewTransform
+import dev.tip.core.diagnostics.FrameRateCounter
+import dev.tip.core.math.RigidPose
+import dev.tip.core.math.Vec2
+import dev.tip.core.math.Vec3
+import dev.tip.core.workspace.SpatialObject
+import dev.tip.core.workspace.SpatialObjectKind
+import dev.tip.core.workspace.WorkspaceState
+import dev.tip.core.tracking.PoseHistory
+import dev.tip.spatial.camera.CameraRuntimeInfo
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.max
+
+/** Camera background + calibrated-pinhole virtual scene renderer. All GL calls stay on the GL thread. */
+class SpatialRenderer : GLSurfaceView.Renderer {
+    @Volatile private var requestRenderCallback: (() -> Unit)? = null
+    @Volatile private var cameraSurfaceListener: ((SurfaceTexture) -> Unit)? = null
+    @Volatile private var cameraInfo: CameraRuntimeInfo? = null
+    @Volatile private var workspace: WorkspaceState? = null
+    @Volatile private var poseHistory: PoseHistory? = null
+    @Volatile private var sourceMapPoints: List<Vec3>? = null
+    @Volatile private var mapPointVertices: FloatArray = FloatArray(0)
+    @Volatile private var mapPointColors: FloatArray = FloatArray(0)
+
+    @Volatile private var surfaceTexture: SurfaceTexture? = null
+    private var externalTextureId = 0
+    @Volatile private var viewWidth = 1
+    @Volatile private var viewHeight = 1
+    private var cameraProgram = 0
+    private var objectProgram = 0
+    private var cameraPositionLocation = 0
+    private var cameraTexCoordLocation = 0
+    private var cameraMatrixLocation = 0
+    private var cameraSamplerLocation = 0
+    private var objectPositionLocation = 0
+    private var objectColorLocation = 0
+    private var objectMvpLocation = 0
+    private var objectPointSizeLocation = 0
+    private val stMatrix = FloatArray(16)
+    private val fpsCounter = FrameRateCounter(windowNs = 1_000_000_000L)
+    @Volatile private var measuredFps = 0.0
+    private var positionBuffer: FloatBuffer = directFloatBuffer(36)
+    private var colorBuffer: FloatBuffer = directFloatBuffer(48)
+    private var cameraPositionBuffer = directFloatBuffer(12)
+    private var cameraUvBuffer = directFloatBuffer(8)
+
+    val renderFps: Double get() = measuredFps
+    val currentSurfaceTexture: SurfaceTexture? get() = surfaceTexture
+
+    fun setRequestRenderCallback(callback: () -> Unit) {
+        requestRenderCallback = callback
+    }
+
+    fun setCameraSurfaceListener(listener: (SurfaceTexture) -> Unit) {
+        cameraSurfaceListener = listener
+        surfaceTexture?.let(listener)
+    }
+
+    fun setCameraInfo(info: CameraRuntimeInfo?) {
+        cameraInfo = info
+        requestRenderCallback?.invoke()
+    }
+
+    fun setWorkspace(value: WorkspaceState?) {
+        workspace = value
+        requestRenderCallback?.invoke()
+    }
+
+    fun setPoseHistory(value: PoseHistory?) {
+        poseHistory = value
+        requestRenderCallback?.invoke()
+    }
+
+    fun setMapPoints(value: List<Vec3>) {
+        if (sourceMapPoints === value) return
+        sourceMapPoints = value
+        val vertices = FloatArray(value.size * 3)
+        val colors = FloatArray(value.size * 4)
+        value.forEachIndexed { index, point ->
+            vertices[index * 3] = point.x.toFloat()
+            vertices[index * 3 + 1] = point.y.toFloat()
+            vertices[index * 3 + 2] = point.z.toFloat()
+            colors[index * 4] = 0.98f
+            colors[index * 4 + 1] = 0.78f
+            colors[index * 4 + 2] = 0.22f
+            colors[index * 4 + 3] = 0.85f
+        }
+        mapPointVertices = vertices
+        mapPointColors = colors
+        requestRenderCallback?.invoke()
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0.02f, 0.025f, 0.03f, 1f)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+        cameraProgram = createProgram(CAMERA_VERTEX_SHADER, CAMERA_FRAGMENT_SHADER)
+        objectProgram = createProgram(OBJECT_VERTEX_SHADER, OBJECT_FRAGMENT_SHADER)
+        cameraPositionLocation = GLES20.glGetAttribLocation(cameraProgram, "aPosition")
+        cameraTexCoordLocation = GLES20.glGetAttribLocation(cameraProgram, "aTexCoord")
+        cameraMatrixLocation = GLES20.glGetUniformLocation(cameraProgram, "uTextureMatrix")
+        cameraSamplerLocation = GLES20.glGetUniformLocation(cameraProgram, "uCameraTexture")
+        objectPositionLocation = GLES20.glGetAttribLocation(objectProgram, "aPosition")
+        objectColorLocation = GLES20.glGetAttribLocation(objectProgram, "aColor")
+        objectMvpLocation = GLES20.glGetUniformLocation(objectProgram, "uMvp")
+        objectPointSizeLocation = GLES20.glGetUniformLocation(objectProgram, "uPointSize")
+
+        val texture = IntArray(1)
+        GLES20.glGenTextures(1, texture, 0)
+        externalTextureId = texture[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTextureId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        surfaceTexture?.release()
+        surfaceTexture = SurfaceTexture(externalTextureId).also { textureSurface ->
+            textureSurface.setDefaultBufferSize(640, 480)
+            textureSurface.setOnFrameAvailableListener { requestRenderCallback?.invoke() }
+            cameraSurfaceListener?.invoke(textureSurface)
+        }
+        fpsCounter.reset()
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewWidth = width.coerceAtLeast(1)
+        viewHeight = height.coerceAtLeast(1)
+        GLES20.glViewport(0, 0, viewWidth, viewHeight)
+        requestRenderCallback?.invoke()
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        measuredFps = fpsCounter.record(SystemClock.elapsedRealtimeNanos())
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+
+        val textureSurface = surfaceTexture
+        var previewTimestampNs = 0L
+        if (textureSurface != null) {
+            try {
+                textureSurface.updateTexImage()
+                textureSurface.getTransformMatrix(stMatrix)
+                previewTimestampNs = textureSurface.timestamp
+            } catch (_: RuntimeException) {
+                // Camera lifecycle may close the producer between SurfaceTexture callbacks.
+            }
+            drawCameraBackground()
+        }
+
+        val info = cameraInfo ?: return
+        val transform = ImageToViewTransform.create(
+            imageWidth = info.intrinsics.imageWidth,
+            imageHeight = info.intrinsics.imageHeight,
+            rotationDegrees = info.relativeDisplayRotationDegrees,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+        )
+        val history = poseHistory ?: return
+        val poseSample = if (previewTimestampNs > 0L) {
+            history.nearest(previewTimestampNs, maxDeltaNs = 180_000_000L)
+        } else {
+            history.latest()
+        } ?: return
+        if (!poseSample.positionValid || !poseSample.orientationValid) return
+
+        val projection = CalibratedProjection.openGlMatrix(info.intrinsics, transform)
+        val view = CalibratedProjection.viewMatrix(poseSample.pose)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        drawDebugGrid(projection, view)
+        drawPointCloud(projection, view)
+
+        val snapshot = workspace?.snapshot() ?: return
+        snapshot.objects.forEach { objectValue -> drawObject(objectValue, projection, view, poseSample.confidence) }
+    }
+
+    fun imagePixelForView(x: Float, y: Float): Vec2? {
+        val info = cameraInfo ?: return null
+        val width = viewWidth
+        val height = viewHeight
+        if (width <= 0 || height <= 0) return null
+        val transform = ImageToViewTransform.create(
+            info.intrinsics.imageWidth,
+            info.intrinsics.imageHeight,
+            info.relativeDisplayRotationDegrees,
+            width,
+            height,
+        )
+        return transform.viewToImage(Vec2(x.toDouble(), y.toDouble()))
+    }
+
+    fun currentPose(): dev.tip.core.tracking.TimedPose? = poseHistory?.latest()
+
+    private fun drawCameraBackground() {
+        val info = cameraInfo
+        val transform = info?.let {
+            ImageToViewTransform.create(
+                it.intrinsics.imageWidth,
+                it.intrinsics.imageHeight,
+                it.relativeDisplayRotationDegrees,
+                viewWidth,
+                viewHeight,
+            )
+        }
+        val screenCorners = arrayOf(
+            Vec2(0.0, viewHeight.toDouble()),
+            Vec2(viewWidth.toDouble(), viewHeight.toDouble()),
+            Vec2(0.0, 0.0),
+            Vec2(viewWidth.toDouble(), 0.0),
+        )
+        val uv = FloatArray(8)
+        if (info != null && transform != null) {
+            screenCorners.forEachIndexed { index, corner ->
+                val pixel = transform.viewToImage(corner) ?: Vec2(0.0, 0.0)
+                uv[index * 2] = (pixel.x / info.intrinsics.imageWidth).toFloat()
+                uv[index * 2 + 1] = (pixel.y / info.intrinsics.imageHeight).toFloat()
+            }
+        } else {
+            val fallback = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+            fallback.copyInto(uv)
+        }
+        cameraUvBuffer = ensureCapacity(cameraUvBuffer, uv.size)
+        cameraUvBuffer.clear(); cameraUvBuffer.put(uv); cameraUvBuffer.position(0)
+        cameraPositionBuffer.clear()
+        cameraPositionBuffer.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+        cameraPositionBuffer.position(0)
+
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glUseProgram(cameraProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTextureId)
+        GLES20.glUniform1i(cameraSamplerLocation, 0)
+        GLES20.glUniformMatrix4fv(cameraMatrixLocation, 1, false, stMatrix, 0)
+        GLES20.glEnableVertexAttribArray(cameraPositionLocation)
+        GLES20.glVertexAttribPointer(cameraPositionLocation, 2, GLES20.GL_FLOAT, false, 0, cameraPositionBuffer)
+        GLES20.glEnableVertexAttribArray(cameraTexCoordLocation)
+        GLES20.glVertexAttribPointer(cameraTexCoordLocation, 2, GLES20.GL_FLOAT, false, 0, cameraUvBuffer)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(cameraPositionLocation)
+        GLES20.glDisableVertexAttribArray(cameraTexCoordLocation)
+    }
+
+    private fun drawPointCloud(projection: FloatArray, view: FloatArray) {
+        val vertices = mapPointVertices
+        val colors = mapPointColors
+        if (vertices.isEmpty()) return
+        drawMesh(vertices, colors, multiply4(projection, view), GLES20.GL_POINTS)
+    }
+
+    private fun drawObject(objectValue: SpatialObject, projection: FloatArray, view: FloatArray, confidence: Double) {
+        val halfSize = if (objectValue.kind == SpatialObjectKind.CUBE) 0.5 else 1.0
+        val model = modelMatrix(
+            objectValue.pose,
+            objectValue.dimensions.x * objectValue.scale.x * halfSize,
+            objectValue.dimensions.y * objectValue.scale.y * halfSize,
+            objectValue.dimensions.z * objectValue.scale.z * halfSize,
+        )
+        val mvp = multiply4(projection, multiply4(view, model))
+        val alpha = (0.45 + confidence * 0.55).toFloat().coerceIn(0.45f, 1f)
+        val (vertices, colors) = when (objectValue.kind) {
+            SpatialObjectKind.CUBE -> cubeMesh(alpha)
+            SpatialObjectKind.PANEL -> panelMesh(alpha)
+        }
+        drawMesh(vertices, colors, mvp, GLES20.GL_TRIANGLES)
+    }
+
+    private fun drawDebugGrid(projection: FloatArray, view: FloatArray) {
+        val vertices = ArrayList<Float>()
+        val colors = ArrayList<Float>()
+        val gridZ = 2.0f
+        val extent = 1.0f
+        for (i in -5..5) {
+            val value = i * 0.2f
+            addLine(vertices, colors, -extent, value, gridZ, extent, value, gridZ, 0.32f, 0.40f, 0.46f, 0.30f)
+            addLine(vertices, colors, value, -extent, gridZ, value, extent, gridZ, 0.32f, 0.40f, 0.46f, 0.30f)
+        }
+        addLine(vertices, colors, 0f, 0f, 0.7f, 0.36f, 0f, 0.7f, 1.0f, 0.30f, 0.28f, 0.95f)
+        addLine(vertices, colors, 0f, 0f, 0.7f, 0f, 0.36f, 0.7f, 0.28f, 0.95f, 0.48f, 0.95f)
+        addLine(vertices, colors, 0f, 0f, 0.7f, 0f, 0f, 1.06f, 0.32f, 0.58f, 1.0f, 0.95f)
+        val mvp = multiply4(projection, view)
+        drawMesh(vertices.toFloatArray(), colors.toFloatArray(), mvp, GLES20.GL_LINES)
+    }
+
+    private fun addLine(
+        vertices: MutableList<Float>, colors: MutableList<Float>,
+        x1: Float, y1: Float, z1: Float, x2: Float, y2: Float, z2: Float,
+        r: Float, g: Float, b: Float, a: Float,
+    ) {
+        vertices.addAll(listOf(x1, y1, z1, x2, y2, z2))
+        repeat(2) { colors.addAll(listOf(r, g, b, a)) }
+    }
+
+    private fun cubeMesh(alpha: Float): Pair<FloatArray, FloatArray> {
+        val faces = listOf(
+            floatArrayOf(-1f, -1f, -1f, 1f, -1f, -1f, 1f, 1f, -1f, -1f, -1f, -1f, 1f, 1f, -1f, -1f, 1f, -1f),
+            floatArrayOf(-1f, -1f, 1f, 1f, 1f, 1f, 1f, -1f, 1f, -1f, -1f, 1f, -1f, 1f, 1f, 1f, 1f, 1f),
+            floatArrayOf(-1f, -1f, -1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, -1f, -1f, -1f, 1f, 1f, -1f, 1f, -1f),
+            floatArrayOf(1f, -1f, -1f, 1f, 1f, 1f, 1f, -1f, 1f, 1f, -1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f),
+            floatArrayOf(-1f, -1f, -1f, 1f, -1f, 1f, 1f, -1f, -1f, -1f, -1f, -1f, -1f, -1f, 1f, 1f, -1f, 1f),
+            floatArrayOf(-1f, 1f, -1f, 1f, 1f, -1f, 1f, 1f, 1f, -1f, 1f, -1f, 1f, 1f, 1f, -1f, 1f, 1f),
+        )
+        val vertices = faces.flatMap { face -> face.asList() }.toFloatArray()
+        val colors = ArrayList<Float>(36 * 4)
+        val shades = listOf(
+            floatArrayOf(0.15f, 0.83f, 0.72f), floatArrayOf(0.11f, 0.62f, 0.76f),
+            floatArrayOf(0.16f, 0.72f, 0.55f), floatArrayOf(0.24f, 0.54f, 0.82f),
+            floatArrayOf(0.12f, 0.66f, 0.78f), floatArrayOf(0.30f, 0.80f, 0.67f),
+        )
+        shades.forEach { color -> repeat(6) { colors.addAll(listOf(color[0], color[1], color[2], alpha)) } }
+        return vertices to colors.toFloatArray()
+    }
+
+    private fun panelMesh(alpha: Float): Pair<FloatArray, FloatArray> {
+        val vertices = floatArrayOf(
+            -0.5f, -0.5f, 0f, 0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f,
+            -0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f, -0.5f, 0.5f, 0f,
+        )
+        val colors = FloatArray(24).also { values ->
+            for (i in 0 until 6) {
+                values[i * 4] = 0.23f
+                values[i * 4 + 1] = 0.70f
+                values[i * 4 + 2] = 0.92f
+                values[i * 4 + 3] = alpha * 0.72f
+            }
+        }
+        return vertices to colors
+    }
+
+    private fun drawMesh(vertices: FloatArray, colors: FloatArray, mvp: FloatArray, primitive: Int) {
+        if (vertices.isEmpty()) return
+        positionBuffer = ensureCapacity(positionBuffer, vertices.size)
+        colorBuffer = ensureCapacity(colorBuffer, colors.size)
+        positionBuffer.clear(); positionBuffer.put(vertices); positionBuffer.position(0)
+        colorBuffer.clear(); colorBuffer.put(colors); colorBuffer.position(0)
+        GLES20.glUseProgram(objectProgram)
+        GLES20.glUniformMatrix4fv(objectMvpLocation, 1, false, mvp, 0)
+        GLES20.glUniform1f(objectPointSizeLocation, if (primitive == GLES20.GL_POINTS) 4f else 1f)
+        GLES20.glEnableVertexAttribArray(objectPositionLocation)
+        GLES20.glVertexAttribPointer(objectPositionLocation, 3, GLES20.GL_FLOAT, false, 0, positionBuffer)
+        GLES20.glEnableVertexAttribArray(objectColorLocation)
+        GLES20.glVertexAttribPointer(objectColorLocation, 4, GLES20.GL_FLOAT, false, 0, colorBuffer)
+        GLES20.glDrawArrays(primitive, 0, vertices.size / 3)
+        GLES20.glDisableVertexAttribArray(objectPositionLocation)
+        GLES20.glDisableVertexAttribArray(objectColorLocation)
+    }
+
+    private fun modelMatrix(pose: RigidPose, sx: Double, sy: Double, sz: Double): FloatArray {
+        val r = pose.orientation.toRotationMatrixRowMajor()
+        return floatArrayOf(
+            (r[0] * sx).toFloat(), (r[3] * sx).toFloat(), (r[6] * sx).toFloat(), 0f,
+            (r[1] * sy).toFloat(), (r[4] * sy).toFloat(), (r[7] * sy).toFloat(), 0f,
+            (r[2] * sz).toFloat(), (r[5] * sz).toFloat(), (r[8] * sz).toFloat(), 0f,
+            pose.position.x.toFloat(), pose.position.y.toFloat(), pose.position.z.toFloat(), 1f,
+        )
+    }
+
+    private fun multiply4(a: FloatArray, b: FloatArray): FloatArray {
+        val out = FloatArray(16)
+        for (column in 0..3) {
+            for (row in 0..3) {
+                var value = 0f
+                for (k in 0..3) value += a[k * 4 + row] * b[column * 4 + k]
+                out[column * 4 + row] = value
+            }
+        }
+        return out
+    }
+
+    private fun createProgram(vertexSource: String, fragmentSource: String): Int {
+        val vertex = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vertex)
+        GLES20.glAttachShader(program, fragment)
+        GLES20.glLinkProgram(program)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
+        GLES20.glDeleteShader(vertex)
+        GLES20.glDeleteShader(fragment)
+        check(status[0] == GLES20.GL_TRUE) { "GL program link failed: ${GLES20.glGetProgramInfoLog(program)}" }
+        return program
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        check(status[0] == GLES20.GL_TRUE) { "GL shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}" }
+        return shader
+    }
+
+    private fun ensureCapacity(buffer: FloatBuffer, floats: Int): FloatBuffer =
+        if (buffer.capacity() >= floats) buffer else directFloatBuffer(max(floats, buffer.capacity() * 2))
+
+    private fun directFloatBuffer(floats: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+    companion object {
+        private const val CAMERA_VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTextureMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTextureMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+        private const val CAMERA_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            uniform samplerExternalOES uCameraTexture;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_FragColor = texture2D(uCameraTexture, vTexCoord);
+            }
+        """
+        private const val OBJECT_VERTEX_SHADER = """
+            attribute vec3 aPosition;
+            attribute vec4 aColor;
+            uniform mat4 uMvp;
+            uniform float uPointSize;
+            varying vec4 vColor;
+            void main() {
+                gl_Position = uMvp * vec4(aPosition, 1.0);
+                gl_PointSize = uPointSize;
+                vColor = aColor;
+            }
+        """
+        private const val OBJECT_FRAGMENT_SHADER = """
+            precision mediump float;
+            varying vec4 vColor;
+            void main() {
+                gl_FragColor = vColor;
+            }
+        """
+    }
+}

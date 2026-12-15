@@ -1,0 +1,32 @@
+# Coordinate systems and time in TIP V0.1
+
+Coordinate mistakes can look plausible. Every transform below is named; anything not measured from hardware is labeled as an assumption.
+
+## Camera image and optical frame
+
+- Camera2 analysis pixels are the unrotated `ImageReader` luma image, origin at top-left, +u right, +v down.
+- OpenCV optical coordinates are +X right, +Y down, +Z forward. When Camera2 supports and TIP requests distortion correction `OFF`, the crop is selected in the pre-correction active-array frame and the calibrated intrinsics are scaled into the luma output. Otherwise TIP avoids applying pre-correction calibration to a possibly corrected YUV image and uses an explicitly approximate focal-length/FOV model.
+- For the uncorrected path, Android distortion coefficients `[k1,k2,k3,k4,k5]` are converted to OpenCV order `[k1,k2,p1,p2,k3]`; OpenCV uses that model in its essential-matrix/PnP path. Pixel-to-ray unprojection inverts the same Brown–Conrady model.
+- The preview and virtual scene share a single `ImageToViewTransform`: rotate raw-buffer pixels by Camera2's sensor/display relative rotation, then uniformly scale and center-crop to the viewport. Touch input applies the inverse transform.
+- The OpenGL overlay projection is pinhole and does not apply a nonlinear lens-distortion warp to the rendered mesh. With HAL correction `OFF`, tracking/touch rays use the calibration distortion model but rendered geometry can still misalign near image edges; this must be measured and is a known limitation. If TIP cannot safely use calibrated intrinsics for the active correction mode, the focal-length estimate or centered-FOV fallback is visibly labeled approximate.
+
+## TIP session world
+
+- The first frame of the accepted two-view initialization is the temporary world origin and has identity camera pose.
+- `RigidPose.orientation` maps camera-local vectors into TIP world. `RigidPose.position` is the camera center in TIP world.
+- OpenCV `recoverPose` returns `X_current = R * X_previous + t`. The camera-to-world rotation is `Rᵀ`; the current camera center in the previous-camera frame is `-Rᵀt`.
+- Two-view monocular geometry fixes the baseline direction and orientation but not its magnitude. TIP assigns the initial baseline one **arbitrary map unit**. PnP positions, object sizes and distances are in that same arbitrary scale. They are not metres, centimetres, or a reliable physical measurement.
+- Workspace objects and anchors use `tip.world.v1`. Anchors are volatile and valid only while the local map that established this frame is alive. There is no save/load or recovery across app restarts.
+
+## Android device / camera / IMU relation
+
+- SensorManager gyroscope readings are expressed in the Android device coordinate frame and timestamped in nanoseconds. The app integrates the gyro with a bounded interpolation history.
+- A provisional `deviceFromRearCamera` mount transform is computed using the Camera2 `SENSOR_ORIENTATION` and a rear-camera axis assumption. It is not a factory extrinsic calibration. A real tablet test must confirm yaw, pitch and roll signs.
+- Gyro orientation is used as a short-term orientation prior only when Camera2 reports `SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME` and an IMU sample brackets/is close to the frame. On unknown clock domains, TIP does not compute a skew or fuse a timestamp-misaligned orientation.
+- Accelerometer, linear-acceleration and gravity sensor availability/samples are collected for diagnostics; V0.1 does **not** integrate them into translation or estimate metric scale. Gyroscope integration alone cannot recover translational position.
+
+## Time
+
+- Camera2 image and SurfaceTexture timestamps identify camera frames. Sensor event timestamps identify sensor samples.
+- Camera frames and sensor samples are compared directly only for the Camera2 `REALTIME` timestamp source. For an unknown camera clock, diagnostics show no computed skew rather than inventing an offset.
+- Pose history is keyed by camera capture timestamp. The renderer samples the nearest pose to the SurfaceTexture timestamp and avoids interpolation across invalid poses or large gaps.
