@@ -2,6 +2,7 @@ package dev.tip.core
 
 import dev.tip.core.camera.CalibratedProjection
 import dev.tip.core.camera.CalibrationSource
+import dev.tip.core.camera.CameraFacing
 import dev.tip.core.camera.CameraIntrinsics
 import dev.tip.core.camera.ImageToViewTransform
 import dev.tip.core.math.Quaternion
@@ -96,6 +97,17 @@ class MathAndCameraTest {
     }
 
     @Test
+    fun cameraFacingUsesTheCorrectSensorToDisplayRotationConvention() {
+        val displayRotations = listOf(0, 90, 180, 270)
+        val backRotations = listOf(90, 0, 270, 180)
+        val frontRotations = listOf(270, 0, 90, 180)
+        displayRotations.forEachIndexed { index, displayRotation ->
+            assertEquals(backRotations[index], CameraFacing.BACK.relativeDisplayRotationDegrees(90, displayRotation))
+            assertEquals(frontRotations[index], CameraFacing.FRONT.relativeDisplayRotationDegrees(270, displayRotation))
+        }
+    }
+
+    @Test
     fun imageToViewTransformRoundTripsForEveryRightAngleRotation() {
         for (rotation in listOf(0, 90, 180, 270)) {
             val transform = ImageToViewTransform.create(640, 480, rotation, 1280, 800)
@@ -103,6 +115,24 @@ class MathAndCameraTest {
             val restored = transform.viewToImage(transform.imageToView(source))!!
             assertEquals("rotation=$rotation x", source.x, restored.x, 1e-9)
             assertEquals("rotation=$rotation y", source.y, restored.y, 1e-9)
+        }
+    }
+
+    @Test
+    fun mirroredImageTransformKeepsForwardAndInverseCoordinatesAligned() {
+        for (rotation in listOf(0, 90, 180, 270)) {
+            val ordinary = ImageToViewTransform.create(640, 480, rotation, 1280, 800)
+            val mirrored = ImageToViewTransform.create(
+                640, 480, rotation, 1280, 800, mirrorHorizontally = true,
+            )
+            val source = Vec2(271.0, 193.0)
+            val normalPoint = ordinary.imageToView(source)
+            val mirroredPoint = mirrored.imageToView(source)
+            val restored = mirrored.viewToImage(mirroredPoint)!!
+            assertEquals("rotation=$rotation mirrored x", 1280.0 - normalPoint.x, mirroredPoint.x, 1e-9)
+            assertEquals("rotation=$rotation mirrored y", normalPoint.y, mirroredPoint.y, 1e-9)
+            assertEquals("rotation=$rotation inverse x", source.x, restored.x, 1e-9)
+            assertEquals("rotation=$rotation inverse y", source.y, restored.y, 1e-9)
         }
     }
 
@@ -141,6 +171,29 @@ class MathAndCameraTest {
             assertEquals("translated rotation=$rotation x", movedExpected.x, movedActual.x, 1e-3)
             assertEquals("translated rotation=$rotation y", movedExpected.y, movedActual.y, 1e-3)
             assertTrue("camera translation should move the projected world point", movedActual != actual)
+        }
+    }
+
+    @Test
+    fun mirroredCalibratedProjectionMatchesMirroredImageTransform() {
+        val intrinsics = CameraIntrinsics(
+            imageWidth = 640,
+            imageHeight = 480,
+            fx = 470.0,
+            fy = 465.0,
+            cx = 319.5,
+            cy = 239.5,
+        )
+        val cameraPoint = Vec3(0.22, -0.14, 2.6)
+        for (rotation in listOf(0, 90, 180, 270)) {
+            val transform = ImageToViewTransform.create(
+                640, 480, rotation, 1280, 800, mirrorHorizontally = true,
+            )
+            val projection = CalibratedProjection.openGlMatrix(intrinsics, transform)
+            val actual = CalibratedProjection.projectToView(projection, cameraPoint, transform)!!
+            val expected = transform.imageToView(intrinsics.project(cameraPoint)!!)
+            assertEquals("mirrored rotation=$rotation x", expected.x, actual.x, 1e-3)
+            assertEquals("mirrored rotation=$rotation y", expected.y, actual.y, 1e-3)
         }
     }
 

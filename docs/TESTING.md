@@ -6,7 +6,7 @@ The Android-free `:core` module has JUnit tests for:
 
 - quaternion composition, vector rotation, matrix conversion and rigid-pose round trips;
 - camera projection/unprojection with and without Brown–Conrady distortion;
-- image/view rotation, center-crop and inverse touch mapping;
+- image/view rotation, center-crop, horizontal mirroring and inverse touch mapping;
 - calibrated OpenGL projection plus camera-view matrix agreement with the pixel transform across four rotations and a translated viewpoint;
 - gyro integration, interpolation, out-of-order timestamp rejection and long-gap handling;
 - camera/sensor clock-domain checks (unknown clock means no fabricated skew);
@@ -14,7 +14,8 @@ The Android-free `:core` module has JUnit tests for:
 - tracking-state loss/recovery transitions;
 - forward ray/plane intersection math, including parallel and behind-camera rejection;
 - workspace create/move/resize/group/select/delete/clear, anchor associations and invalid command rejection;
-- observed-timestamp FPS calculation.
+- observed-timestamp FPS calculation;
+- palm-width-normalized pinch hysteresis and invalid/tiny-hand rejection.
 
 Run with:
 
@@ -32,7 +33,7 @@ The Android build and CI workflow also assemble the debug APK:
 
 ## Device diagnostic mode
 
-The app itself is the on-device diagnostic mode. The HUD reports live Camera2 resolution/timestamp and lens-correction modes, calibration source, observed camera/tracking/render rates, feature/match/inlier counts, local point count, tracker state/confidence, pose validity, sensor availability/rate/accuracy, clock skew only when comparable, OpenCV processing time, CPU and process heap estimate. The OpenGL view renders the camera background, initialized point cloud, axes/grid, cube and panel.
+The app itself is the on-device diagnostic mode. The HUD reports live Camera2 resolution/timestamp and lens-correction modes, calibration source, observed camera/tracking/render rates, feature/match/inlier counts, local point count, tracker state/confidence, pose validity, sensor availability/rate/accuracy, clock skew only when comparable, OpenCV processing time, CPU and process heap estimate. When enabled, the hand path also reports delegate, result rate, detector-callback and frame-to-result timings, dropped frames and result age. These values are diagnostics; measure hands-off versus hands-on runs rather than assuming the model reduces latency. The OpenGL view renders the camera background, initialized point cloud, axes/grid, cube and panel, with an optional hand skeleton overlay.
 
 Complete [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) on the realme Pad 2 and retain raw logs/screen recordings. Do not infer achieved FPS, thermal stability, return error, device compatibility, or sensor rates from this repository, a CI runner, or synthetic tests.
 

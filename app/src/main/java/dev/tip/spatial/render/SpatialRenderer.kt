@@ -15,6 +15,7 @@ import dev.tip.core.workspace.SpatialObject
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceState
 import dev.tip.core.tracking.PoseHistory
+import dev.tip.core.camera.CameraFacing
 import dev.tip.spatial.camera.CameraRuntimeInfo
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -163,13 +164,7 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         }
 
         val info = cameraInfo ?: return
-        val transform = ImageToViewTransform.create(
-            imageWidth = info.intrinsics.imageWidth,
-            imageHeight = info.intrinsics.imageHeight,
-            rotationDegrees = info.relativeDisplayRotationDegrees,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-        )
+        val transform = imageToViewTransform(info, viewWidth, viewHeight)
         val history = poseHistory ?: return
         val poseSample = if (previewTimestampNs > 0L) {
             history.nearest(previewTimestampNs, maxDeltaNs = 180_000_000L)
@@ -203,27 +198,40 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         val width = viewWidth
         val height = viewHeight
         if (width <= 0 || height <= 0) return null
-        val transform = ImageToViewTransform.create(
-            info.intrinsics.imageWidth,
-            info.intrinsics.imageHeight,
-            info.relativeDisplayRotationDegrees,
-            width,
-            height,
-        )
+        val transform = imageToViewTransform(info, width, height)
         return transform.viewToImage(Vec2(x.toDouble(), y.toDouble()))
+    }
+
+    /** Maps raw Camera2 image pixels through the same crop/rotation transform as the camera preview. */
+    fun imagePointToView(pixel: Vec2): Vec2? {
+        val info = cameraInfo ?: return null
+        val width = viewWidth
+        val height = viewHeight
+        if (!pixel.isFinite() || width <= 0 || height <= 0) return null
+        val transform = imageToViewTransform(info, width, height)
+        return transform.imageToView(pixel)
     }
 
     fun currentPose(): dev.tip.core.tracking.TimedPose? = poseHistory?.latest()
 
     /** Hit-test object centers in the same calibrated viewport used for rendering. */
-    fun hitTestObject(viewX: Float, viewY: Float, minimumRadiusPx: Double): String? {
+    fun hitTestObject(
+        viewX: Float,
+        viewY: Float,
+        minimumRadiusPx: Double,
+        poseTimestampNs: Long? = null,
+    ): String? {
         if (!viewX.isFinite() || !viewY.isFinite() || !minimumRadiusPx.isFinite() || minimumRadiusPx <= 0.0) return null
         val info = cameraInfo ?: return null
-        val poseSample = poseHistory?.latest()?.takeIf { it.positionValid && it.orientationValid } ?: return null
-        val transform = ImageToViewTransform.create(
-            info.intrinsics.imageWidth,
-            info.intrinsics.imageHeight,
-            info.relativeDisplayRotationDegrees,
+        val history = poseHistory ?: return null
+        val candidatePose = if (poseTimestampNs != null) {
+            history.nearest(poseTimestampNs, maxDeltaNs = 120_000_000L)
+        } else {
+            history.latest()
+        }
+        val poseSample = candidatePose?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        val transform = imageToViewTransform(
+            info,
             viewWidth.coerceAtLeast(1),
             viewHeight.coerceAtLeast(1),
         )
@@ -254,17 +262,19 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         }.minByOrNull { it.second }?.first
     }
 
+    private fun imageToViewTransform(info: CameraRuntimeInfo, width: Int, height: Int): ImageToViewTransform =
+        ImageToViewTransform.create(
+            imageWidth = info.intrinsics.imageWidth,
+            imageHeight = info.intrinsics.imageHeight,
+            rotationDegrees = info.relativeDisplayRotationDegrees,
+            viewWidth = width,
+            viewHeight = height,
+            mirrorHorizontally = info.lensFacing == CameraFacing.FRONT,
+        )
+
     private fun drawCameraBackground() {
         val info = cameraInfo
-        val transform = info?.let {
-            ImageToViewTransform.create(
-                it.intrinsics.imageWidth,
-                it.intrinsics.imageHeight,
-                it.relativeDisplayRotationDegrees,
-                viewWidth,
-                viewHeight,
-            )
-        }
+        val transform = info?.let { imageToViewTransform(it, viewWidth, viewHeight) }
         val screenCorners = arrayOf(
             Vec2(0.0, viewHeight.toDouble()),
             Vec2(viewWidth.toDouble(), viewHeight.toDouble()),

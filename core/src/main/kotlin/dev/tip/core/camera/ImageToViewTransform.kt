@@ -3,7 +3,7 @@ package dev.tip.core.camera
 import dev.tip.core.math.Vec2
 import kotlin.math.max
 
-/** Affine mapping from raw analysis-image pixels to view pixels, with a fill/center-crop policy. */
+/** Affine mapping from raw analysis-image pixels to view pixels, with fill/center-crop and optional horizontal mirroring. */
 data class ImageToViewTransform(
     val imageWidth: Int,
     val imageHeight: Int,
@@ -16,6 +16,7 @@ data class ImageToViewTransform(
     val d: Double,
     val e: Double,
     val f: Double,
+    val mirroredHorizontally: Boolean = false,
 ) {
     private val determinant = a * e - b * d
 
@@ -46,6 +47,7 @@ data class ImageToViewTransform(
             rotationDegrees: Int,
             viewWidth: Int,
             viewHeight: Int,
+            mirrorHorizontally: Boolean = false,
         ): ImageToViewTransform {
             require(imageWidth > 0 && imageHeight > 0 && viewWidth > 0 && viewHeight > 0)
             val rotation = ((rotationDegrees % 360) + 360) % 360
@@ -63,15 +65,15 @@ data class ImageToViewTransform(
                 180 -> doubleArrayOf(-s, 0.0, imageWidth * s + offsetX, 0.0, -s, imageHeight * s + offsetY)
                 else -> doubleArrayOf(0.0, s, offsetX, -s, 0.0, imageWidth * s + offsetY)
             }
-            val a = coefficients[0]
-            val b = coefficients[1]
-            val c = coefficients[2]
+            val a = if (mirrorHorizontally) -coefficients[0] else coefficients[0]
+            val b = if (mirrorHorizontally) -coefficients[1] else coefficients[1]
+            val c = if (mirrorHorizontally) viewWidth - coefficients[2] else coefficients[2]
             val d = coefficients[3]
             val e = coefficients[4]
             val f = coefficients[5]
             return ImageToViewTransform(
                 imageWidth, imageHeight, viewWidth, viewHeight, rotation,
-                a, b, c, d, e, f,
+                a, b, c, d, e, f, mirrorHorizontally,
             )
         }
     }

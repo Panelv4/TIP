@@ -22,8 +22,10 @@ import android.os.SystemClock
 import android.view.Surface
 import android.util.Range
 import android.util.Size
+import dev.tip.core.camera.CameraFacing
 import dev.tip.core.tracking.CameraTimestampDomain
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ln
@@ -37,6 +39,14 @@ class Camera2Engine(
         fun onCameraConfigured(info: CameraRuntimeInfo)
         fun onGrayFrame(frame: GrayCameraFrame)
         fun onCameraError(message: String)
+
+        /** Optional, independently throttled hand-analysis input. Return true only when a slot is ready. */
+        fun shouldAnalyzeHandFrame(cameraTimestampNs: Long): Boolean = false
+
+        /** The listener owns this bitmap lease and must call [CameraHandFrame.release] when finished. */
+        fun onHandFrame(frame: CameraHandFrame) {
+            frame.release()
+        }
     }
 
     private val appContext = context.applicationContext
@@ -45,6 +55,9 @@ class Camera2Engine(
     private val cameraHandler = Handler(cameraThread.looper)
     private val analysisThread = HandlerThread("TIP-ImageAnalysis").apply { start() }
     private val analysisHandler = Handler(analysisThread.looper)
+    private val handFrameThread = HandlerThread("TIP-HandFrames").apply { start() }
+    private val handFrameHandler = Handler(handFrameThread.looper)
+    private val handConversionInProgress = AtomicBoolean(false)
     @Volatile private var closed = false
     private val requestGeneration = AtomicInteger(0)
 
@@ -58,6 +71,7 @@ class Camera2Engine(
         viewWidth: Int,
         viewHeight: Int,
         displayRotationDegrees: Int,
+        lensFacing: CameraFacing = CameraFacing.BACK,
     ) {
         if (closed) return
         val generation = requestGeneration.incrementAndGet()
@@ -69,13 +83,13 @@ class Camera2Engine(
                     reportError("Camera permission is not granted")
                     return@post
                 }
-                val cameraId = chooseBackCameraId()
-                    ?: throw IllegalStateException("No back-facing Camera2 device is available")
+                val cameraId = chooseCameraId(lensFacing)
+                    ?: throw IllegalStateException("No ${lensFacing.name.lowercase()}-facing Camera2 device is available")
                 val characteristics = cameraManager.getCameraCharacteristics(cameraId)
                 val streamMap = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     ?: throw IllegalStateException("Camera2 stream configuration map is unavailable")
                 val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-                val relativeRotation = ((sensorOrientation - displayRotationDegrees) % 360 + 360) % 360
+                val relativeRotation = lensFacing.relativeDisplayRotationDegrees(sensorOrientation, displayRotationDegrees)
                 val targetRawAspect = if (relativeRotation == 90 || relativeRotation == 270) {
                     viewHeight.toDouble() / viewWidth.coerceAtLeast(1)
                 } else {
@@ -113,7 +127,7 @@ class Camera2Engine(
                 )
                 val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
                 imageReader = reader
-                reader.setOnImageAvailableListener({ source -> drainLatestImage(source) }, analysisHandler)
+                reader.setOnImageAvailableListener({ source -> drainLatestImage(source, generation) }, analysisHandler)
                 val outputSurface = Surface(surfaceTexture)
                 previewSurface = outputSurface
 
@@ -141,6 +155,7 @@ class Camera2Engine(
                 }
                 val runtimeInfo = CameraRuntimeInfo(
                     cameraId = cameraId,
+                    lensFacing = lensFacing,
                     outputSize = size,
                     sensorOrientationDegrees = sensorOrientation,
                     displayRotationDegrees = displayRotationDegrees,
@@ -212,6 +227,7 @@ class Camera2Engine(
             cameraThread.quitSafely()
         }
         analysisThread.quitSafely()
+        handFrameThread.quitSafely()
     }
 
     private fun createSession(
@@ -275,24 +291,82 @@ class Camera2Engine(
         )
     }
 
-    private fun drainLatestImage(source: ImageReader) {
-        var image: Image? = null
+    private fun isCurrentGeneration(generation: Int): Boolean =
+        !closed && generation == requestGeneration.get()
+
+    private fun drainLatestImage(source: ImageReader, generation: Int) {
+        if (!isCurrentGeneration(generation)) return
+        var imageToClose: Image? = null
         try {
-            image = source.acquireLatestImage() ?: return
+            val image = source.acquireLatestImage() ?: return
+            imageToClose = image
+            if (!isCurrentGeneration(generation)) return
             val plane = image.planes.firstOrNull() ?: return
             val bytes = copyLumaPlane(plane.buffer, plane.rowStride, plane.pixelStride, image.width, image.height)
+            val arrivalElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
             val frame = GrayCameraFrame(
                 width = image.width,
                 height = image.height,
                 luma = bytes,
                 cameraTimestampNs = image.timestamp,
-                arrivalElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos(),
+                arrivalElapsedRealtimeNs = arrivalElapsedRealtimeNs,
             )
+            if (!isCurrentGeneration(generation)) return
             listener.onGrayFrame(frame)
+
+            // The feature tracker owns the Camera2 analysis thread. Retain at most one Image and
+            // convert it on a separate handler so optional RGB work cannot extend the VO callback.
+            if (handConversionInProgress.compareAndSet(false, true)) {
+                val wantsHand = isCurrentGeneration(generation) &&
+                    runCatching { listener.shouldAnalyzeHandFrame(image.timestamp) }.getOrDefault(false)
+                if (wantsHand) {
+                    imageToClose = null // ownership moves to the hand-frame worker
+                    val queued = handFrameHandler.post {
+                        var convertedBitmap: android.graphics.Bitmap? = null
+                        var deliveredFrame: CameraHandFrame? = null
+                        try {
+                            convertedBitmap = Yuv420BitmapConverter.convert(image)
+                            convertedBitmap?.let { bitmap ->
+                                val handFrame = CameraHandFrame(
+                                    bitmap = bitmap,
+                                    sourceWidth = image.width,
+                                    sourceHeight = image.height,
+                                    cameraTimestampNs = image.timestamp,
+                                    arrivalElapsedRealtimeNs = arrivalElapsedRealtimeNs,
+                                    releaseStorage = { Yuv420BitmapConverter.release(bitmap) },
+                                )
+                                deliveredFrame = handFrame
+                                convertedBitmap = null // the frame now owns the bitmap lease
+                                if (isCurrentGeneration(generation)) {
+                                    listener.onHandFrame(handFrame)
+                                } else {
+                                    handFrame.release()
+                                }
+                                deliveredFrame = null // ownership was transferred or explicitly released
+                            }
+                        } catch (error: Exception) {
+                            deliveredFrame?.release()
+                            convertedBitmap?.let(Yuv420BitmapConverter::release)
+                            android.util.Log.w("Camera2Engine", "Hand-analysis frame was rejected", error)
+                        } finally {
+                            runCatching { image.close() }
+                            handConversionInProgress.set(false)
+                        }
+                    }
+                    if (!queued) {
+                        runCatching { image.close() }
+                        handConversionInProgress.set(false)
+                    }
+                } else {
+                    handConversionInProgress.set(false)
+                }
+            }
         } catch (error: Exception) {
-            reportError("Camera frame read failed: ${error.message ?: error.javaClass.simpleName}")
+            if (isCurrentGeneration(generation)) {
+                reportError("Camera frame read failed: ${error.message ?: error.javaClass.simpleName}")
+            }
         } finally {
-            image?.close()
+            imageToClose?.close()
         }
     }
 
@@ -320,11 +394,13 @@ class Camera2Engine(
         return result
     }
 
-    private fun chooseBackCameraId(): String? {
-        val ids = cameraManager.cameraIdList
-        return ids.firstOrNull { id ->
-            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
+    private fun chooseCameraId(lensFacing: CameraFacing): String? {
+        val requestedFacing = when (lensFacing) {
+            CameraFacing.BACK -> CameraCharacteristics.LENS_FACING_BACK
+            CameraFacing.FRONT -> CameraCharacteristics.LENS_FACING_FRONT
+        }
+        return cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == requestedFacing
         }
     }
 
