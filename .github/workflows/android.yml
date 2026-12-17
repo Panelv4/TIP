@@ -33,13 +33,31 @@ jobs:
           from pathlib import Path
           import re
           import sys
+          import xml.etree.ElementTree as ET
           lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
           diagnostic_indexes = set()
           for index, line in enumerate(lines):
               if re.search(r"(^e: |error:|Unresolved reference|Type mismatch|Expecting )", line, re.I):
                   diagnostic_indexes.update(range(max(0, index - 1), min(len(lines), index + 12)))
           diagnostics = [lines[index] for index in sorted(diagnostic_indexes)]
-          selected = diagnostics[-160:] + ["--- Gradle log tail ---"] + lines[-25:]
+          test_failures = []
+          for report in sorted(Path("core/build/test-results/test").glob("TEST-*.xml")):
+              try:
+                  root = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for case in root.iter("testcase"):
+                  failure = case.find("failure")
+                  if failure is None:
+                      failure = case.find("error")
+                  if failure is not None:
+                      name = f"{case.get('classname', '?')}.{case.get('name', '?')}"
+                      details = " ".join((failure.get("message") or failure.text or "").split())
+                      test_failures.append(f"{name}: {details[:800]}")
+          selected = diagnostics[-160:]
+          if test_failures:
+              selected += ["--- JUnit test failures ---"] + test_failures[:20]
+          selected += ["--- Gradle log tail ---"] + lines[-25:]
           tail = "\\n".join(selected)
           escaped = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
           print(f"::error title=Gradle failure::{escaped}")

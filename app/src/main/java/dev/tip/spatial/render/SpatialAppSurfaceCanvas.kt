@@ -146,6 +146,6 @@ internal object SpatialAppSurfaceCanvas {
         canvas.drawText(instance.message.orEmpty().take(80), width * 0.08f, height * 0.61f, title)
     }
 
-    private const val MAX_TEXTURE_EDGE = 1024.0
+    private const val MAX_TEXTURE_EDGE = 1024
     private const val MIN_TEXTURE_EDGE = 256
 }
