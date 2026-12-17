@@ -61,7 +61,7 @@ class SpatialAppRuntimeTest {
         val app = runtime.createInstance(CalculatorSpatialApp.spec()).instance!!
         val equals = app.spec.components.first { it.id == "key_4_3" }
         val wrongTarget = SpatialAppInputEvent.Activate(
-            expectedComponentId = "key_4_3",
+            expectedComponentId = "key_4_2",
             normalizedX = equals.bounds.x + equals.bounds.width / 2,
             normalizedY = equals.bounds.y + equals.bounds.height / 2,
             source = SpatialInputSource.TOUCH,
@@ -402,7 +402,7 @@ class SpatialAppRuntimeTest {
                 type = SpatialUiComponentType.TEXT_FIELD,
                 bounds = SpatialUiBounds(0.1, 0.1, 0.8, 0.3),
                 stateKey = "secret",
-                acceptedInputs = setOf(SpatialInputSource.TOUCH, SpatialInputSource.HAND, SpatialInputSource.SYSTEM_IME),
+                acceptedInputs = setOf(SpatialInputSource.TOUCH, SpatialInputSource.HAND),
                 secure = true,
             ),
         ),

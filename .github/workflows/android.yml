@@ -52,7 +52,7 @@ jobs:
                       failure = case.find("error")
                   if failure is not None:
                       name = f"{case.get('classname', '?')}.{case.get('name', '?')}"
-                      details = " ".join((failure.get("message") or failure.text or "").split())
+                      details = " ".join(f"{failure.get('message') or ''} {failure.text or ''}".split())
                       test_failures.append(f"{name}: {details[:800]}")
           selected = diagnostics[-160:]
           if test_failures:
