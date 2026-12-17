@@ -366,7 +366,7 @@ class MediaPipeHandTrackingProvider(context: Context) : HandTrackingProvider, Au
             }
             abandoned.forEach {
                 runCatching { it.mpImage.close() }
-                it.frame.frame.release()
+                it.frame.release()
             }
         }
     }
