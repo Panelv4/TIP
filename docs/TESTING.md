@@ -6,7 +6,7 @@ The Android-free `:core` module has JUnit tests for:
 
 - quaternion composition, vector rotation, matrix conversion and rigid-pose round trips;
 - camera projection/unprojection with and without Brown–Conrady distortion;
-- image/view rotation, center-crop and inverse touch mapping;
+- image/view rotation, center-crop, horizontal mirroring and inverse touch mapping;
 - calibrated OpenGL projection plus camera-view matrix agreement with the pixel transform across four rotations and a translated viewpoint;
 - gyro integration, interpolation, out-of-order timestamp rejection and long-gap handling;
 - camera/sensor clock-domain checks (unknown clock means no fabricated skew);

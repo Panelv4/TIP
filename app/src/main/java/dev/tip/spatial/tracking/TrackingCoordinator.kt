@@ -84,7 +84,10 @@ class TrackingCoordinator(
         workspace.updateTracking(TrackingState.INITIALIZING, 0.0)
         deviceOrientationAtOrigin = null
         lastPose = RigidPose.IDENTITY
-        deviceFromCamera = CameraImuTransform.deviceFromRearCamera(info.sensorOrientationDegrees)
+        deviceFromCamera = CameraImuTransform.deviceFromCamera(
+            sensorOrientationDegrees = info.sensorOrientationDegrees,
+            facing = info.lensFacing,
+        )
         stateMachine.beginSession()
         val ready = OpenCVLoader.initLocal()
         odometry = if (ready) OpenCvVisualOdometry(info.intrinsics) else null
@@ -204,6 +207,38 @@ class TrackingCoordinator(
             lastMessage = result.message,
             lastPose = timedPose ?: poseHistory.latest(),
             openCvReady = true,
+        )
+        onDiagnostics(diagnostics)
+    }
+
+    @Synchronized
+    fun disconnectCamera() {
+        if (closed) return
+        odometry?.close()
+        odometry = null
+        cameraInfo = null
+        cameraRate.reset()
+        trackingRate.reset()
+        poseHistory.clear()
+        mapPoints = emptyList()
+        deviceOrientationAtOrigin = null
+        deviceFromCamera = Quaternion.IDENTITY
+        lastPose = RigidPose.IDENTITY
+        val status = stateMachine.waitingForCamera()
+        clearWorkspace()
+        workspace.updateTracking(status.state, status.confidence)
+        diagnostics = diagnostics.copy(
+            cameraInfo = null,
+            status = status,
+            cameraFps = 0.0,
+            trackingFps = 0.0,
+            processingMs = null,
+            sensorSkewMs = null,
+            gyroPriorAvailable = false,
+            mapLandmarks = 0,
+            mapPoints = mapPoints,
+            lastMessage = status.message,
+            lastPose = null,
         )
         onDiagnostics(diagnostics)
     }

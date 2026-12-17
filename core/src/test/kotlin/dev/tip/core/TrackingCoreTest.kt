@@ -1,6 +1,7 @@
 package dev.tip.core
 
 import dev.tip.core.math.Quaternion
+import dev.tip.core.camera.CameraFacing
 import dev.tip.core.math.RigidPose
 import dev.tip.core.math.Vec3
 import dev.tip.core.tracking.GyroTimeline
@@ -65,6 +66,14 @@ class TrackingCoreTest {
         )
         val nearLost = history.nearest(1_180_000_000L)!!
         assertFalse(nearLost.positionValid)
+    }
+
+    @Test
+    fun frontAndRearCameraMountsUseOppositeOpticalAxes() {
+        val rear = CameraImuTransform.deviceFromCamera(90, CameraFacing.BACK)
+        val front = CameraImuTransform.deviceFromCamera(90, CameraFacing.FRONT)
+        assertEquals(-1.0, rear.rotate(Vec3.UNIT_Z).z, 1e-9)
+        assertEquals(1.0, front.rotate(Vec3.UNIT_Z).z, 1e-9)
     }
 
     @Test

@@ -2,6 +2,7 @@ package dev.tip.spatial.camera
 
 import android.graphics.Bitmap
 import android.util.Size
+import dev.tip.core.camera.CameraFacing
 import dev.tip.core.camera.CameraIntrinsics
 import dev.tip.core.tracking.CameraTimestampDomain
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,6 +47,7 @@ class CameraHandFrame(
 
 data class CameraRuntimeInfo(
     val cameraId: String,
+    val lensFacing: CameraFacing,
     val outputSize: Size,
     val sensorOrientationDegrees: Int,
     val displayRotationDegrees: Int,

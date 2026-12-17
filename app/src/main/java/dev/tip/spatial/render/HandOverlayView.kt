@@ -11,6 +11,7 @@ import dev.tip.core.camera.ImageToViewTransform
 import dev.tip.core.input.HandFrame
 import dev.tip.core.input.HandTrackingStatus
 import dev.tip.core.math.Vec2
+import dev.tip.core.camera.CameraFacing
 import dev.tip.spatial.camera.CameraRuntimeInfo
 
 /** Draws MediaPipe's normalized image-space hand skeleton over the identically cropped camera view. */
@@ -80,6 +81,7 @@ class HandOverlayView @JvmOverloads constructor(
             rotationDegrees = info.relativeDisplayRotationDegrees,
             viewWidth = width,
             viewHeight = height,
+            mirrorHorizontally = info.lensFacing == CameraFacing.FRONT,
         )
         val byId = hand.landmarks.associateBy { it.id }
         val points = byId.mapNotNull { (id, landmark) ->
@@ -100,11 +102,9 @@ class HandOverlayView @JvmOverloads constructor(
             canvas.drawCircle(point.x.toFloat(), point.y.toFloat(), JOINT_RADIUS_DP * resources.displayMetrics.density, jointPaint)
         }
         if (pinchActive) {
-            val thumb = points["thumb_tip"]
-            val index = points["index_tip"]
-            if (thumb != null && index != null) {
-                val center = Vec2((thumb.x + index.x) * 0.5, (thumb.y + index.y) * 0.5)
-                canvas.drawCircle(center.x.toFloat(), center.y.toFloat(), PINCH_RADIUS_DP * resources.displayMetrics.density, cursorPaint)
+            val wrist = points["wrist"]
+            if (wrist != null) {
+                canvas.drawCircle(wrist.x.toFloat(), wrist.y.toFloat(), PINCH_RADIUS_DP * resources.displayMetrics.density, cursorPaint)
             }
         }
     }

@@ -55,10 +55,11 @@ OpenCV is resolved as `org.opencv:opencv:4.10.0`; see [THIRD_PARTY_NOTICES.md](T
 
 1. Add an object with the touch workflow and wait for the visual tracker to report `TRACKING`.
 2. Tap `Hands: Off`. The app initializes MediaPipe (GPU first, CPU fallback); hand analysis remains opt-in. Wait for a live result and verify the on-screen skeleton follows the camera image.
-3. Pinch-hold over the rendered object to select and grab it, move your hand, then release. A low-confidence/lost hand, stale result, or invalid timestamp-matched camera pose cancels the grab. Touch controls are still available.
-4. The HUD reports the selected delegate, result FPS, detector-callback latency, frame-to-result time, input drops and result age. These are diagnostics, not evidence that the optional model improves end-to-end latency. Compare hands on/off on the target device under the same conditions; inference may increase CPU, heat or lag.
+3. Pinch-hold over the rendered object to grab it, move your wrist to translate it, then release. A low-confidence/lost hand, stale result, or invalid timestamp-matched camera pose cancels the grab. Touch controls are still available.
+4. Tap `Camera: Back` / `Camera: Front` to switch lenses. The front preview, hand overlay, object projection, and touch/hand rays use the same horizontally mirrored view transform. Switching lenses resets tracking and clears session objects because the two camera coordinate frames are not calibrated to each other.
+5. The HUD reports the selected delegate, result FPS, detector-callback latency, frame-to-result time, input drops and result age. These are diagnostics, not evidence that the optional model improves end-to-end latency. Compare hands on/off on the target device under the same conditions; inference may increase CPU, heat or lag.
 
-The hand gesture uses a palm-width-normalized image-space pinch to gate a Camera2 ray. The ray is mapped through TIP's visual pose history to a camera-facing map plane at grab start. It is not a metric 3D hand position or physical-surface interaction; camera map scale and odometry quality still bound the result.
+The hand gesture uses a palm-width-normalized image-space pinch to select the object, then uses the wrist landmark's Camera2 ray to translate it on the camera-facing map plane established at grab start. It is not a metric 3D hand position or physical-surface interaction; camera map scale and odometry quality still bound the result.
 
 ## Project structure
 
