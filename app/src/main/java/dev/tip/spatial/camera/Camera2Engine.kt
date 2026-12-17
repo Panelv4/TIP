@@ -24,6 +24,7 @@ import android.util.Range
 import android.util.Size
 import dev.tip.core.tracking.CameraTimestampDomain
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ln
@@ -37,6 +38,14 @@ class Camera2Engine(
         fun onCameraConfigured(info: CameraRuntimeInfo)
         fun onGrayFrame(frame: GrayCameraFrame)
         fun onCameraError(message: String)
+
+        /** Optional, independently throttled hand-analysis input. Return true only when a slot is ready. */
+        fun shouldAnalyzeHandFrame(cameraTimestampNs: Long): Boolean = false
+
+        /** The listener owns this bitmap lease and must call [CameraHandFrame.release] when finished. */
+        fun onHandFrame(frame: CameraHandFrame) {
+            frame.release()
+        }
     }
 
     private val appContext = context.applicationContext
@@ -45,6 +54,9 @@ class Camera2Engine(
     private val cameraHandler = Handler(cameraThread.looper)
     private val analysisThread = HandlerThread("TIP-ImageAnalysis").apply { start() }
     private val analysisHandler = Handler(analysisThread.looper)
+    private val handFrameThread = HandlerThread("TIP-HandFrames").apply { start() }
+    private val handFrameHandler = Handler(handFrameThread.looper)
+    private val handConversionInProgress = AtomicBoolean(false)
     @Volatile private var closed = false
     private val requestGeneration = AtomicInteger(0)
 
@@ -212,6 +224,7 @@ class Camera2Engine(
             cameraThread.quitSafely()
         }
         analysisThread.quitSafely()
+        handFrameThread.quitSafely()
     }
 
     private fun createSession(
@@ -276,23 +289,68 @@ class Camera2Engine(
     }
 
     private fun drainLatestImage(source: ImageReader) {
-        var image: Image? = null
+        var imageToClose: Image? = null
         try {
-            image = source.acquireLatestImage() ?: return
+            val image = source.acquireLatestImage() ?: return
+            imageToClose = image
             val plane = image.planes.firstOrNull() ?: return
             val bytes = copyLumaPlane(plane.buffer, plane.rowStride, plane.pixelStride, image.width, image.height)
+            val arrivalElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
             val frame = GrayCameraFrame(
                 width = image.width,
                 height = image.height,
                 luma = bytes,
                 cameraTimestampNs = image.timestamp,
-                arrivalElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos(),
+                arrivalElapsedRealtimeNs = arrivalElapsedRealtimeNs,
             )
             listener.onGrayFrame(frame)
+
+            // The feature tracker owns the Camera2 analysis thread. Retain at most one Image and
+            // convert it on a separate handler so optional RGB work cannot extend the VO callback.
+            if (handConversionInProgress.compareAndSet(false, true)) {
+                val wantsHand = runCatching { listener.shouldAnalyzeHandFrame(image.timestamp) }.getOrDefault(false)
+                if (wantsHand) {
+                    imageToClose = null // ownership moves to the hand-frame worker
+                    val queued = handFrameHandler.post {
+                        var convertedBitmap: android.graphics.Bitmap? = null
+                        var deliveredFrame: CameraHandFrame? = null
+                        try {
+                            convertedBitmap = Yuv420BitmapConverter.convert(image)
+                            convertedBitmap?.let { bitmap ->
+                                val handFrame = CameraHandFrame(
+                                    bitmap = bitmap,
+                                    sourceWidth = image.width,
+                                    sourceHeight = image.height,
+                                    cameraTimestampNs = image.timestamp,
+                                    arrivalElapsedRealtimeNs = arrivalElapsedRealtimeNs,
+                                    releaseStorage = { Yuv420BitmapConverter.release(bitmap) },
+                                )
+                                deliveredFrame = handFrame
+                                convertedBitmap = null // the frame now owns the bitmap lease
+                                listener.onHandFrame(handFrame)
+                                deliveredFrame = null // a successful callback owns the bitmap lease
+                            }
+                        } catch (error: Exception) {
+                            deliveredFrame?.release()
+                            convertedBitmap?.let(Yuv420BitmapConverter::release)
+                            android.util.Log.w("Camera2Engine", "Hand-analysis frame was rejected", error)
+                        } finally {
+                            runCatching { image.close() }
+                            handConversionInProgress.set(false)
+                        }
+                    }
+                    if (!queued) {
+                        runCatching { image.close() }
+                        handConversionInProgress.set(false)
+                    }
+                } else {
+                    handConversionInProgress.set(false)
+                }
+            }
         } catch (error: Exception) {
             reportError("Camera frame read failed: ${error.message ?: error.javaClass.simpleName}")
         } finally {
-            image?.close()
+            imageToClose?.close()
         }
     }
 

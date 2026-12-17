@@ -29,8 +29,14 @@ import android.widget.Toast
 import dev.tip.core.math.Quaternion
 import dev.tip.core.math.RayPlaneIntersection
 import dev.tip.core.math.RigidPose
+import dev.tip.core.math.Vec2
 import dev.tip.core.math.Vec3
+import dev.tip.core.input.HandFrame
+import dev.tip.core.input.HandTrackingListener
+import dev.tip.core.input.HandTrackingStatus
+import dev.tip.core.input.PinchGestureGate
 import dev.tip.core.tracking.PoseHistory
+import dev.tip.core.tracking.TimedPose
 import dev.tip.core.tracking.TrackingState
 import dev.tip.core.workspace.AgentCommandEnvelope
 import dev.tip.core.workspace.SpatialObjectKind
@@ -38,10 +44,13 @@ import dev.tip.core.workspace.WorkspaceCommand
 import dev.tip.core.workspace.WorkspaceState
 import dev.tip.core.workspace.WORKSPACE_PROTOCOL_VERSION
 import dev.tip.spatial.camera.Camera2Engine
+import dev.tip.spatial.camera.CameraHandFrame
 import dev.tip.spatial.camera.CameraRuntimeInfo
 import dev.tip.spatial.camera.GrayCameraFrame
+import dev.tip.spatial.render.HandOverlayView
 import dev.tip.spatial.render.SpatialGlView
 import dev.tip.spatial.sensors.MotionSensorEngine
+import dev.tip.spatial.tracking.MediaPipeHandTrackingProvider
 import dev.tip.spatial.tracking.TrackerDiagnostics
 import dev.tip.spatial.tracking.TrackingCoordinator
 import java.util.Locale
@@ -49,6 +58,7 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 class MainActivity : Activity(), Camera2Engine.Listener {
     private enum class InteractionMode { PLACE, SELECT }
@@ -57,6 +67,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private lateinit var diagnosticsText: TextView
     private lateinit var modeText: TextView
     private lateinit var cameraEngine: Camera2Engine
+    private lateinit var handProvider: MediaPipeHandTrackingProvider
+    private lateinit var handOverlay: HandOverlayView
     private lateinit var sensorEngine: MotionSensorEngine
     private lateinit var workspace: WorkspaceState
     private lateinit var poseHistory: PoseHistory
@@ -81,9 +93,25 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     @Volatile private var isResumed = false
     @Volatile private var openingCamera = false
     @Volatile private var objectMode = SpatialObjectKind.CUBE
+    @Volatile private var handControlsEnabled = false
+    @Volatile private var lastHandResultElapsedMs = 0L
+    @Volatile private var lastHandDiagnosticsUiElapsedMs = 0L
     private var interactionMode = InteractionMode.PLACE
     private var selectedObjectId: String? = null
     private var selectedText: TextView? = null
+    private var handControlButton: Button? = null
+    private val handPinchGate = PinchGestureGate()
+    private var handGrabbedObjectId: String? = null
+    private var handGrabPlanePoint = Vec3.ZERO
+    private var handGrabPlaneNormal = Vec3.UNIT_Z
+    private var handGrabOffset = Vec3.ZERO
+
+    private val handFrameListener = HandTrackingListener { frame ->
+        val receivedAt = SystemClock.elapsedRealtime()
+        runOnUiThread {
+            if (isResumed && handControlsEnabled) handleHandFrame(frame, receivedAt)
+        }
+    }
 
     private var downX = 0f
     private var downY = 0f
@@ -127,6 +155,17 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
         workspace = WorkspaceState()
         poseHistory = PoseHistory()
+        handProvider = MediaPipeHandTrackingProvider(this)
+        handProvider.onDiagnostics = {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastHandDiagnosticsUiElapsedMs >= 500L) {
+                lastHandDiagnosticsUiElapsedMs = now
+                runOnUiThread {
+                    updateHandControlButton()
+                    refreshDiagnosticsText()
+                }
+            }
+        }
         sensorEngine = MotionSensorEngine(this)
         trackingCoordinator = TrackingCoordinator(
             sensors = sensorEngine,
@@ -169,6 +208,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         glView.onResume()
         sensorEngine.start()
+        if (handControlsEnabled) handProvider.start(handFrameListener)
         refreshWorkspaceUi()
         maybeOpenCamera()
     }
@@ -190,6 +230,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             )
             cameraInfo = updated
             glView.spatialRenderer.setCameraInfo(updated)
+            if (::handOverlay.isInitialized) handOverlay.setCameraInfo(updated)
             refreshDiagnosticsText()
         }
     }
@@ -201,18 +242,25 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         isResumed = false
         openingCamera = false
+        handProvider.stop()
+        releaseHandGrab()
+        handPinchGate.reset()
+        lastHandResultElapsedMs = 0L
+        handOverlay.clear()
         cameraEngine.close()
         sensorEngine.stop()
         trackingCoordinator.reinitialize()
         refreshWorkspaceUi()
         cameraInfo = null
         glView.spatialRenderer.setCameraInfo(null)
+        handOverlay.setCameraInfo(null)
         glView.onPause()
         super.onPause()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(refreshDiagnostics)
+        handProvider.close()
         trackingCoordinator.close()
         cameraEngine.shutdown()
         sensorEngine.shutdown()
@@ -228,6 +276,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         cameraInfo = info
         openingCamera = false
         glView.spatialRenderer.setCameraInfo(info)
+        handOverlay.setCameraInfo(info)
         trackingCoordinator.configure(info)
         refreshWorkspaceUi()
         refreshDiagnosticsText()
@@ -235,6 +284,17 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     override fun onGrayFrame(frame: GrayCameraFrame) {
         if (isResumed) trackingCoordinator.onFrame(frame)
+    }
+
+    override fun shouldAnalyzeHandFrame(cameraTimestampNs: Long): Boolean =
+        isResumed && handControlsEnabled && handProvider.shouldAnalyzeFrame(cameraTimestampNs)
+
+    override fun onHandFrame(frame: CameraHandFrame) {
+        if (!isResumed || !handControlsEnabled) {
+            frame.release()
+            return
+        }
+        handProvider.submitFrame(frame)
     }
 
     override fun onCameraError(message: String) {
@@ -262,6 +322,9 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private fun createOverlayUi() {
         val root = FrameLayout(this)
         root.addView(glView, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        handOverlay = HandOverlayView(this)
+        handOverlay.setCameraInfo(cameraInfo)
+        root.addView(handOverlay, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
 
         diagnosticsText = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -303,6 +366,9 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         workflowButtons.addView(actionButton("Place") { setInteractionMode(InteractionMode.PLACE) }, weightParams())
         workflowButtons.addView(actionButton("Select / move") { setInteractionMode(InteractionMode.SELECT) }, weightParams())
+        val handButton = actionButton("Hands: Off") { toggleHandControls() }
+        handControlButton = handButton
+        workflowButtons.addView(handButton, weightParams())
         workflowButtons.addView(actionButton("Delete") { deleteSelectedObject() }, weightParams())
         workflowButtons.addView(actionButton("Clear") { clearWorkspace() }, weightParams())
         toolbar.addView(workflowButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -343,6 +409,33 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         refreshWorkspaceUi()
     }
 
+    private fun toggleHandControls() {
+        handControlsEnabled = !handControlsEnabled
+        if (handControlsEnabled) {
+            lastHandResultElapsedMs = 0L
+            if (isResumed) handProvider.start(handFrameListener)
+        } else {
+            handProvider.stop()
+            handPinchGate.reset()
+            releaseHandGrab()
+            lastHandResultElapsedMs = 0L
+            if (::handOverlay.isInitialized) handOverlay.clear()
+        }
+        updateHandControlButton()
+        refreshWorkspaceUi()
+        refreshDiagnosticsText()
+    }
+
+    private fun updateHandControlButton() {
+        val state = handProvider.diagnostics().state
+        handControlButton?.text = when {
+            !handControlsEnabled -> "Hands: Off"
+            state == "STARTING" -> "Hands: Starting"
+            state == "ERROR" || state == "UNAVAILABLE" -> "Hands: Error"
+            else -> "Hands: On"
+        }
+    }
+
     private fun setObjectMode(kind: SpatialObjectKind) {
         objectMode = kind
         interactionMode = InteractionMode.PLACE
@@ -354,10 +447,16 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         val snapshot = workspace.snapshot()
         selectedObjectId = snapshot.selectedObjectId
         val selected = snapshot.objects.firstOrNull { it.id == selectedObjectId }
-        modeText.text = when (interactionMode) {
+        val modeInstruction = when (interactionMode) {
             InteractionMode.PLACE -> "PLACE · tap empty space to add a ${objectMode.name.lowercase()} · units are arbitrary"
             InteractionMode.SELECT -> "SELECT / MOVE · tap an object, drag to move, pinch to resize, twist to rotate"
         }
+        modeText.text = if (handControlsEnabled) {
+            "$modeInstruction · hand: pinch-hold an object, move, release"
+        } else {
+            modeInstruction
+        }
+        updateHandControlButton()
         selectedText?.text = selected?.let {
             "Selected: ${it.name} · ${it.kind.name.lowercase()} · scale " +
                 "${format("%.2f", it.scale.x)} × ${format("%.2f", it.scale.y)} × ${format("%.2f", it.scale.z)}"
@@ -440,7 +539,127 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         refreshDiagnosticsText()
     }
 
+    private fun handleHandFrame(frame: HandFrame, receivedAtElapsedMs: Long) {
+        if (!isResumed || !handControlsEnabled || isFinishing || isDestroyed) return
+        lastHandResultElapsedMs = receivedAtElapsedMs
+        val info = cameraInfo
+        if (info == null || glView.width <= 0 || glView.height <= 0) {
+            handPinchGate.reset()
+            releaseHandGrab()
+            handOverlay.clear()
+            return
+        }
+
+        when (frame.status) {
+            HandTrackingStatus.LOST -> {
+                handPinchGate.reset()
+                releaseHandGrab()
+                handOverlay.clear()
+                return
+            }
+            HandTrackingStatus.DEGRADED -> {
+                handPinchGate.reset()
+                releaseHandGrab()
+                handOverlay.updateHand(frame, info, pinchActive = false)
+                return
+            }
+            HandTrackingStatus.TRACKING -> Unit
+        }
+
+        val pinchState = pinchState(frame, info)
+        if (pinchState == null) handPinchGate.reset()
+        val pinching = pinchState == true
+        val imagePoint = handPinchPoint(frame, info)
+        val wasGrabbing = handGrabbedObjectId != null
+        val handPose = handPoseAt(frame.timestampNs)
+        val viewPoint = imagePoint?.let(glView.spatialRenderer::imagePointToView)
+
+        if (pinching && !wasGrabbing && viewPoint != null && handPose != null) {
+            beginHandGrab(viewPoint.x.toFloat(), viewPoint.y.toFloat(), frame.timestampNs, handPose)
+        }
+        if (pinching && handGrabbedObjectId != null) {
+            if (viewPoint != null && handPose != null) {
+                moveHandGrab(viewPoint.x.toFloat(), viewPoint.y.toFloat(), handPose)
+            } else {
+                releaseHandGrab()
+            }
+        } else if (!pinching && wasGrabbing) {
+            releaseHandGrab()
+        }
+        handOverlay.updateHand(frame, info, pinching)
+    }
+
+    private fun pinchState(frame: HandFrame, info: CameraRuntimeInfo): Boolean? {
+        val points = frame.landmarks.associateBy { it.id }
+        val scale = minOf(1.0, MAX_HAND_INPUT_DIMENSION.toDouble() / maxOf(info.intrinsics.imageWidth, info.intrinsics.imageHeight))
+        val inputWidth = (info.intrinsics.imageWidth * scale).roundToInt().coerceAtLeast(1)
+        val inputHeight = (info.intrinsics.imageHeight * scale).roundToInt().coerceAtLeast(1)
+        fun inputPoint(id: String): Vec2? = points[id]
+            ?.takeIf { it.visible && it.confidence >= MIN_INTERACTION_CONFIDENCE }
+            ?.let { Vec2(it.x * inputWidth, it.y * inputHeight) }
+        val thumbTip = inputPoint("thumb_tip") ?: return null
+        val indexTip = inputPoint("index_tip") ?: return null
+        val indexMcp = inputPoint("index_mcp") ?: return null
+        val pinkyMcp = inputPoint("pinky_mcp") ?: return null
+        return handPinchGate.update(thumbTip, indexTip, indexMcp, pinkyMcp)
+    }
+
+    private fun handPinchPoint(frame: HandFrame, info: CameraRuntimeInfo): Vec2? {
+        val points = frame.landmarks.associateBy { it.id }
+        fun imagePoint(id: String): Vec2? = points[id]
+            ?.takeIf { it.visible && it.confidence >= MIN_INTERACTION_CONFIDENCE }
+            ?.let { Vec2(it.x * info.intrinsics.imageWidth, it.y * info.intrinsics.imageHeight) }
+        val thumb = imagePoint("thumb_tip") ?: return null
+        val index = imagePoint("index_tip") ?: return null
+        return Vec2((thumb.x + index.x) * 0.5, (thumb.y + index.y) * 0.5)
+    }
+
+    private fun handPoseAt(timestampNs: Long): TimedPose? =
+        poseHistory.nearest(timestampNs, maxDeltaNs = 120_000_000L)
+            ?.takeIf { it.positionValid && it.orientationValid && it.state == TrackingState.TRACKING }
+
+    private fun beginHandGrab(viewX: Float, viewY: Float, timestampNs: Long, pose: TimedPose) {
+        if (interactionMode != InteractionMode.SELECT) {
+            interactionMode = InteractionMode.SELECT
+            refreshWorkspaceUi()
+        }
+        val hit = glView.spatialRenderer.hitTestObject(
+            viewX,
+            viewY,
+            minimumRadiusPx = dp(30).toDouble(),
+            poseTimestampNs = timestampNs,
+        ) ?: return
+        val selected = workspace.snapshot().objects.firstOrNull { it.id == hit } ?: return
+        selectObject(hit)
+        handGrabPlanePoint = selected.pose.position
+        handGrabPlaneNormal = pose.pose.orientation.rotate(Vec3.UNIT_Z).normalized()
+        val ray = worldRayAt(viewX, viewY, pose) ?: return
+        val intersection = RayPlaneIntersection.intersect(ray.first, ray.second, handGrabPlanePoint, handGrabPlaneNormal) ?: return
+        handGrabObjectId = hit
+        handGrabOffset = selected.pose.position - intersection
+    }
+
+    private fun moveHandGrab(viewX: Float, viewY: Float, pose: TimedPose) {
+        val id = handGrabbedObjectId ?: return
+        val ray = worldRayAt(viewX, viewY, pose) ?: return
+        val intersection = RayPlaneIntersection.intersect(ray.first, ray.second, handGrabPlanePoint, handGrabPlaneNormal) ?: return
+        val current = workspace.snapshot().objects.firstOrNull { it.id == id } ?: run {
+            releaseHandGrab()
+            return
+        }
+        val updated = current.pose.copy(position = intersection + handGrabOffset)
+        applyWorkspaceCommand(WorkspaceCommand.MoveObject(id, updated))
+    }
+
+    private fun releaseHandGrab() {
+        handGrabObjectId = null
+        handGrabOffset = Vec3.ZERO
+        handGrabPlanePoint = Vec3.ZERO
+        handGrabPlaneNormal = Vec3.UNIT_Z
+    }
+
     private fun handleSceneTouch(event: MotionEvent): Boolean {
+        if (handGrabbedObjectId != null) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
@@ -532,8 +751,13 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     }
 
     private fun worldRayAt(viewX: Float, viewY: Float): Pair<Vec3, Vec3>? {
-        val info = cameraInfo ?: return null
         val sample = glView.spatialRenderer.currentPose()?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        return worldRayAt(viewX, viewY, sample)
+    }
+
+    private fun worldRayAt(viewX: Float, viewY: Float, sample: TimedPose): Pair<Vec3, Vec3>? {
+        val info = cameraInfo ?: return null
+        if (!sample.positionValid || !sample.orientationValid) return null
         val pixel = glView.spatialRenderer.imagePixelForView(viewX, viewY) ?: return null
         val direction = sample.pose.orientation.rotate(info.intrinsics.rayForPixel(pixel)).normalized()
         if (!direction.isFinite() || direction.norm() <= 1e-9) return null
@@ -684,6 +908,26 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         val cameraFps = if (tracker.cameraFps > 0.0) format("%.1f", tracker.cameraFps) else "—"
         val trackingFps = if (tracker.trackingFps > 0.0) format("%.1f", tracker.trackingFps) else "—"
         val renderFps = if (glView.spatialRenderer.renderFps > 0.0) format("%.1f", glView.spatialRenderer.renderFps) else "—"
+        val hand = handProvider.diagnostics()
+        val handResultStale = handControlsEnabled && lastHandResultElapsedMs > 0L &&
+            now - lastHandResultElapsedMs > MAX_HAND_RESULT_AGE_MS
+        if (handResultStale) {
+            handPinchGate.reset()
+            releaseHandGrab()
+            handOverlay.clear()
+            lastHandResultElapsedMs = 0L
+        }
+        val handState = when {
+            !handControlsEnabled -> "OFF"
+            handResultStale -> "STALE"
+            else -> hand.state
+        }
+        val handAge = if (handControlsEnabled && lastHandResultElapsedMs > 0L) {
+            "${(now - lastHandResultElapsedMs).coerceAtLeast(0L)} ms"
+        } else {
+            "—"
+        }
+        val handError = hand.error?.let { " · ${it.take(72)}" }.orEmpty()
         val errorLine = cameraError?.let { "\nCamera error: $it" }.orEmpty()
         val nativeLine = if (!tracker.openCvReady) "\nOpenCV native runtime: unavailable" else ""
         val text = buildString {
@@ -696,6 +940,11 @@ class MainActivity : Activity(), Camera2Engine.Listener {
                 .append(" · HAL req ").append(camera?.rotateAndCropMode ?: "—")
             append("\nIntrinsics: ").append(calibration).append(if (camera?.intrinsics?.isApproximate == true) " (approximate)" else "")
             append("\nFPS  camera ").append(cameraFps).append(" · tracking ").append(trackingFps).append(" · render ").append(renderFps)
+            append("\nHand ").append(handState).append(" · ").append(hand.delegate)
+                .append(" · result ").append(if (hand.resultFps > 0.0) format("%.1f Hz", hand.resultFps) else "—")
+                .append(" · infer/callback ").append(hand.detectorLatencyMs?.let { format("%.1f ms", it) } ?: "—")
+                .append(" · frame→result ").append(hand.frameToResultMs?.let { format("%.1f ms", it) } ?: "—")
+                .append(" · age ").append(handAge).append(" · dropped ").append(hand.droppedFrames).append(handError)
             append("\nFeatures ").append(status.features).append(" · matches ").append(status.matches)
             append(" · inliers ").append(status.inliers).append(" · map ").append(tracker.mapPoints.size).append(" pts")
             append("\nPose position: ").append(positionText)
@@ -765,5 +1014,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     companion object {
         private const val CAMERA_PERMISSION_REQUEST = 4101
+        private const val MIN_INTERACTION_CONFIDENCE = 0.30
+        private const val MAX_HAND_RESULT_AGE_MS = 750L
+        private const val MAX_HAND_INPUT_DIMENSION = 320
     }
 }

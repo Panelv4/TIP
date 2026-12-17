@@ -44,7 +44,7 @@ fun interface HandTrackingListener {
     fun onHandFrame(frame: HandFrame)
 }
 
-/** A future adapter must report source frame, capture time, confidence, and explicit tracking loss. */
+/** Provider lifecycle boundary; results carry their source frame, capture time, confidence, and tracking loss. */
 interface HandTrackingProvider {
     val providerId: String
     fun start(listener: HandTrackingListener)

@@ -213,13 +213,40 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         return transform.viewToImage(Vec2(x.toDouble(), y.toDouble()))
     }
 
+    /** Maps raw Camera2 image pixels through the same crop/rotation transform as the camera preview. */
+    fun imagePointToView(pixel: Vec2): Vec2? {
+        val info = cameraInfo ?: return null
+        val width = viewWidth
+        val height = viewHeight
+        if (!pixel.isFinite() || width <= 0 || height <= 0) return null
+        val transform = ImageToViewTransform.create(
+            info.intrinsics.imageWidth,
+            info.intrinsics.imageHeight,
+            info.relativeDisplayRotationDegrees,
+            width,
+            height,
+        )
+        return transform.imageToView(pixel)
+    }
+
     fun currentPose(): dev.tip.core.tracking.TimedPose? = poseHistory?.latest()
 
     /** Hit-test object centers in the same calibrated viewport used for rendering. */
-    fun hitTestObject(viewX: Float, viewY: Float, minimumRadiusPx: Double): String? {
+    fun hitTestObject(
+        viewX: Float,
+        viewY: Float,
+        minimumRadiusPx: Double,
+        poseTimestampNs: Long? = null,
+    ): String? {
         if (!viewX.isFinite() || !viewY.isFinite() || !minimumRadiusPx.isFinite() || minimumRadiusPx <= 0.0) return null
         val info = cameraInfo ?: return null
-        val poseSample = poseHistory?.latest()?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        val history = poseHistory ?: return null
+        val candidatePose = if (poseTimestampNs != null) {
+            history.nearest(poseTimestampNs, maxDeltaNs = 120_000_000L)
+        } else {
+            history.latest()
+        }
+        val poseSample = candidatePose?.takeIf { it.positionValid && it.orientationValid } ?: return null
         val transform = ImageToViewTransform.create(
             info.intrinsics.imageWidth,
             info.intrinsics.imageHeight,

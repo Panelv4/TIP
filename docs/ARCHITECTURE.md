@@ -19,7 +19,10 @@ SensorManager gyro / accel timestamps ─┘    ├─ triangulated local landma
                                             ├─ local-map PnP + RANSAC pose updates
                                             └─ confidence / failure-state machine
 
-Camera2 SurfaceTexture ──> OpenGL ES camera background
+Optional Camera2 color lease ──> MediaPipe Hand Landmarker ──> image landmarks / pinch gate
+                                                              └─ timestamp-matched camera ray
+
+Camera2 SurfaceTexture ──> OpenGL ES camera background + optional hand-skeleton overlay
 estimated camera pose + runtime camera model K + viewport transform + workspace objects
                        └─> OpenGL ES virtual scene (cube, panel, axes/grid)
 
@@ -45,28 +48,29 @@ The analysis stream uses Camera2 `ImageReader` luma and timestamps; a separate `
 - `math`: immutable vectors, normalized quaternions, rigid poses, affine image/view transform, calibrated camera projection/unprojection, and guarded forward ray/plane intersection.
 - `tracking`: explicit state transitions and confidence/status types; timestamped pose history and gyro integration primitives.
 - `workspace`: cube/panel object model, session anchor model, create/select/move/resize/group/delete/query command vocabulary, version and validation boundary.
-- `input`: provider-neutral hand frame/landmark contract (timestamp, frame metadata, per-landmark confidence, tracking status). No provider is bundled in V0.1.
+- `input`: provider-neutral hand frame/landmark contract (timestamp, frame metadata, per-landmark confidence, tracking status) and a palm-width-normalized pinch gate with hysteresis.
 - `diagnostics`: rate counters and measured timing data; missing data stays missing rather than being represented as zero.
 
 ### `app/`
 
-- `camera`: Camera2 lifecycle, runtime camera/stream/intrinsic/timestamp capability report, timestamped YUV luma delivery.
+- `camera`: Camera2 lifecycle, runtime camera/stream/intrinsic/timestamp capability report, timestamped YUV luma delivery, and an opt-in hand-color frame lease converted away from the visual-odometry callback thread.
 - `sensors`: runtime sensor inventory and timestamped gyro/accelerometer/linear-acceleration samples with accuracy.
-- `tracking`: OpenCV ORB, Lowe-ratio descriptor filtering, RANSAC essential matrix/recoverPose initialization, triangulation, local landmark matching, PnP RANSAC, keyframes and state reporting. There is no loop closure or place recognition.
-- `render`: OpenGL ES external-camera texture plus calibrated 3D projection. World pose is sampled near the preview frame timestamp where possible; center/radius hit tests project session objects through the same camera matrix and viewport transform.
-- `ui`: place/select workflow, touch drag on a camera-facing plane, pinch scaling, twist rotation, discrete size/rotation actions, delete/clear/reinitialize, and tracking/performance diagnostics.
+- `tracking`: OpenCV ORB, Lowe-ratio descriptor filtering, RANSAC essential matrix/recoverPose initialization, triangulation, local landmark matching, PnP RANSAC, keyframes and state reporting. The optional MediaPipe Hand Landmarker adapter uses LIVE_STREAM mode, one hand, bounded input rate and one in-flight frame. There is no loop closure or place recognition.
+- `render`: OpenGL ES external-camera texture plus calibrated 3D projection. World pose is sampled near the preview frame timestamp where possible; center/radius hit tests project session objects through the same camera matrix and viewport transform. The hand skeleton uses the matching image-to-view transform.
+- `ui`: place/select workflow, touch drag on a camera-facing plane, optional hand pinch-and-move, touch pinch scaling, twist rotation, discrete size/rotation actions, delete/clear/reinitialize, and tracking/performance diagnostics.
 
 ## Spatial workspace interaction
 
 - `Place` + `Cube`/`Panel` sends a tap on empty camera-view space through the inverse image-to-view transform and calibrated pixel-to-ray model. The object is created one arbitrary map unit from the current camera along that ray, with an initial camera-facing orientation. Placement requires a valid current pose and explicit `TRACKING` state.
 - `Select / move` hit-tests rendered object centers with a bounded screen-space radius. A selected object is highlighted. A single-finger drag intersects each calibrated camera ray with the plane through the object that faced the camera at drag start; the initial grab offset is retained so the object does not jump to the finger. Parallel/behind-camera intersections are rejected.
 - A two-finger pinch applies a bounded uniform scale and finger twist applies rotation about the camera-facing world axis. Buttons provide small discrete resize/rotation steps; delete and clear use the same validated workspace command path. `Reinit` resets both the visual map and session objects.
-- These are direct manipulation operations on the current monocular map—not a surface detector or depth-based placement system. They cannot establish real-world distances, intersect physical surfaces, survive process restart, or compensate for visual-odometry drift. Verify viewpoint consistency and the manipulation behavior on hardware before treating the workflow as stable.
+- Optional hand interaction draws MediaPipe's normalized image landmarks through the same crop/rotation affine as the preview. A palm-width-normalized thumb/index pinch selects a projected object; subsequent index/thumb midpoint rays use the camera pose nearest the hand capture timestamp and intersect the plane established at grab start. Tracking loss, weak landmarks, stale results, or an unavailable pose release the grab. No hand landmark `z` value is interpreted as metric depth.
+- These are direct manipulation operations on the current monocular map—not a surface detector or depth-based placement system. They cannot establish real-world distances, intersect physical surfaces, survive process restart, or compensate for visual-odometry drift. Verify viewpoint consistency and the manipulation behavior on hardware before treating the workflow as stable. The optional detector may affect CPU/thermal load and has not been shown to reduce lag.
 
 ## Thread ownership
 
 - Camera open/configure/close is serialized on a camera handler thread.
-- `ImageReader` callbacks run on one analysis thread; OpenCV state is owned by that thread.
+- `ImageReader` luma callbacks run on one analysis thread; OpenCV state is owned by that thread. The optional color-frame conversion runs on a separate hand-frame handler, retaining at most one `Image` and returning a reusable bitmap lease after inference completes.
 - Sensor callbacks update a synchronized bounded timestamp timeline.
 - OpenGL object mutation occurs through immutable snapshots / `queueEvent`; the renderer never calls Camera2 or SensorManager.
 - Activity pause/permission denial closes Camera2 resources; renderer and tracking state are reset on reinitialization.
@@ -83,7 +87,7 @@ There is no “freeze and call it stable” path. Recovery does not claim reloca
 
 ## Extension boundaries
 
-- Hand input: `HandTrackingProvider` emits timestamped landmarks with a declared coordinate frame and tracking metadata. A future HandTrace adapter would perform an explicit frame transform; TIP's world frame remains authoritative.
+- Hand input: `HandTrackingProvider` emits timestamped landmarks with a declared coordinate frame and tracking metadata. The current MediaPipe adapter reports normalized, unrotated Camera2 image coordinates; it does not import Project-Life code or its stereo reconstruction. TIP's world frame remains authoritative.
 - Agent operations: `WorkspaceCommand` is an agent-neutral, versioned command model. V0.1 exposes no network endpoint and integrates no agent. A future adapter must validate IDs, bounds, units/scale status and permissions before applying commands.
 - Persistent maps and collaboration are future capabilities, not implicit properties of this session-only anchor store.
 

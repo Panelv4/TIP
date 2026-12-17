@@ -1,6 +1,6 @@
 # TIP extension contracts (V0.1)
 
-TIP owns its spatial coordinate system and workspace state. These contracts do not add a remote endpoint, external adapter, third-party project dependency, or authorization mechanism. They define the boundary a later adapter must implement.
+TIP owns its spatial coordinate system and workspace state. These command contracts do not add a remote endpoint, authorization mechanism, or agent execution path. The Android app now has an optional local MediaPipe hand-input adapter; it does not import Project-Life application code or expose hand data remotely.
 
 ## Workspace command envelope, version 1
 
@@ -42,9 +42,11 @@ The in-process `WorkspaceState` validates protocol version, IDs, finite values, 
 
 ## Hand input provider
 
-`HandTrackingProvider` is the replaceable source boundary. A `HandFrame` includes capture timestamp, sequence, provider-neutral tracking status, explicit `CoordinateFrameMetadata` (frame ID/version/units/description), per-landmark identity/coordinates/optional depth/confidence/visibility. Consumers must transform source coordinates explicitly to TIP's session frame; timestamps and coordinate frame must not be guessed. No hand tracker is bundled in V0.1. Touch remains the available placement and direct-manipulation input (select, drag, resize, rotate, delete).
+`HandTrackingProvider` is the replaceable source boundary. A `HandFrame` includes capture timestamp, sequence, provider-neutral tracking status, explicit `CoordinateFrameMetadata` (frame ID/version/units/description), per-landmark identity/coordinates/optional model-relative depth/confidence/visibility. Consumers must transform source coordinates explicitly to TIP's session frame; timestamps and coordinate frame must not be guessed.
+
+The optional Android provider uses MediaPipe Tasks Vision `HandLandmarker` in LIVE_STREAM mode with the bundled model copied byte-for-byte from Project-Life/HandTrace (source hash and licensing caveat are in `THIRD_PARTY_NOTICES.md`). Its `tip.camera.image.v1` coordinates are normalized within the unrotated Camera2 frame; `z` is explicitly model-relative, not metric. The current UI draws the skeleton and supports pinch-to-grab/move through a pose sampled near that camera timestamp. It does not implement stereo triangulation, metric hand depth, physical surface contact, hand-based placement, remote input, or any speed guarantee. Touch remains the fallback for placement and manipulation (select, drag, resize, rotate, delete).
 
 ## CRADEL / HandTrace boundaries
 
 - CRADEL's inspected public Android app is an Accessibility-based device agent and its README says it has no exposed API. TIP therefore does not assume an endpoint or import CRADEL code. Any future CRADEL adapter should translate its structured intent into this versioned TIP command contract outside the spatial core.
-- Project-Life/HandTrace's inspected implementation uses stereo calibration and its own camera/world conventions. A future HandTrace input adapter must translate frames, units, timestamps and confidence into the provider contract; TIP does not directly depend on or assume matching coordinates from HandTrace.
+- Project-Life/HandTrace's inspected implementation uses stereo calibration and its own camera/world conventions. TIP adapts only the MediaPipe hand-landmarker path to a single Camera2 stream; it does not import Project-Life code, stereo calibration, or its world coordinates. A future stereo adapter must translate frames, units, timestamps and confidence into TIP's provider contract and separately validate calibration and synchronization.
