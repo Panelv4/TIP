@@ -68,6 +68,7 @@ sealed interface WorkspaceCommand {
     data class MoveObject(val objectId: String, val pose: RigidPose) : WorkspaceCommand
     data class ResizeObject(val objectId: String, val scale: Vec3) : WorkspaceCommand
     data class SelectObject(val objectId: String?) : WorkspaceCommand
+    data class DeleteObject(val objectId: String) : WorkspaceCommand
     data class GroupObjects(val groupId: String, val objectIds: Set<String>) : WorkspaceCommand
     data object ClearWorkspace : WorkspaceCommand
 }

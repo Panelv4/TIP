@@ -6,11 +6,12 @@ TIP is an independent Android spatial-computing prototype. It does not require C
 
 This repository establishes a Kotlin/Android Camera2 + SensorManager + OpenCV + OpenGL ES foundation:
 
-- Camera2 runtime capability query and timestamped YUV luma frames; camera preview and image analysis share a configured crop/stream size and report the lens-distortion correction mode.
+- Camera2 runtime capability query and timestamped YUV luma frames; preview and analysis share a configured crop/stream size. Resolution-aware size selection avoids tiny exact-aspect modes (such as 160×96) when a useful 640×360/640×480-class stream is available.
+- The preview applies sensor/display rotation once in a shared image-to-view transform and requests HAL rotate-and-crop `NONE` when supported. The HUD reports sensor, display, preview and HAL rotation values to diagnose device-specific orientation behavior.
 - Camera calibration metadata is used only when the HAL supports disabling distortion correction; Android's coefficient order is converted for OpenCV. Otherwise the focal-length estimate or centered-FOV fallback is explicitly marked approximate.
 - OpenCV ORB feature matching, RANSAC essential-matrix/recoverPose initialization, two-view triangulation and local-map PnP/RANSAC updates.
 - Timestamped gyro orientation prior when Camera2 and sensor clocks are explicitly comparable; runtime accelerometer/gyro/linear-acceleration inventory and diagnostics.
-- OpenGL ES camera background, calibrated-pinhole 3D cube/panel placement, axes/grid and initial local landmark point cloud.
+- OpenGL ES camera background and calibrated-pinhole 3D scene; cube/panel placement, projected selection, camera-facing-plane drag, pinch resize, twist rotation, delete/clear and the initial local landmark point cloud.
 - Visible `INITIALIZING`, `TRACKING`, `DEGRADED`, `LOST` and `RECOVERING` state, confidence, feature/inlier counts, FPS, processing time, sensor timing, CPU and heap estimates.
 - An Android-free `core/` module for coordinate math, camera projection, timestamped pose history, state transitions, session anchors, workspace commands and future hand-provider contracts.
 
@@ -41,12 +42,13 @@ The app requests camera access at runtime. It reports which rear camera, stream 
 
 OpenCV is resolved as `org.opencv:opencv:4.10.0`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The selected stack does not include ARCore.
 
-## Use
+## Use: place, select, and manipulate
 
-1. Start in a reasonably lit indoor room with texture and wait for a stable `TRACKING` state.
-2. Select `Cube` or `Panel` and tap the camera view to place it along the corresponding camera ray.
-3. Move/rotate the tablet and inspect pose, confidence, FPS, inliers and point cloud. Reinitialization starts a new temporary map and clears its anchors.
-4. Read the map scale and tracking validity indicators literally: distances are arbitrary, session-only units, and a stale numeric pose is not a valid position while the tracker reports loss.
+1. Use a well-lit, textured scene and wait until the HUD reports `TRACKING`. Placement is disabled in other tracker states; TIP does not invent a pose when position is invalid.
+2. Choose `Cube` or `Panel`, stay in `Place`, and tap an empty part of the camera view. The object is placed one **arbitrary map unit** along that calibrated camera ray; this is not a metre estimate.
+3. Switch to `Select / move`, tap an object to select it (selected objects are highlighted), and drag to move it in a plane facing the camera at the start of the drag. A two-finger pinch scales it uniformly and twisting the fingers rotates it around the camera-facing axis. The `Smaller`, `Larger`, and `Rotate` buttons provide discrete alternatives.
+4. Use `Delete` for the selected object, `Clear` for all session objects, or `Reinit` to start a fresh visual map. All objects/anchors are in-memory for the current tracking session and disappear on reinitialization or process exit.
+5. Move the tablet around the placed objects and verify the virtual geometry changes viewpoint with the camera. Watch pose validity, tracking state, inliers, recovery events, and diagnostics. If tracking is lost, stop treating the last numeric pose as current; device-level registration and return-to-view error still need to be measured using the validation worksheet.
 
 ## Project structure
 

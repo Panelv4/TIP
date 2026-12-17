@@ -11,6 +11,7 @@
 | TIP commit / APK SHA-256 | |
 | JDK / Gradle / SDK Build Tools | |
 | Camera ID / facing / sensor orientation | |
+| Display / preview rotation / HAL rotate-and-crop mode | |
 | Camera timestamp source | |
 | Analysis stream size / achieved camera FPS | |
 | Intrinsics source (calibrated or focal-length estimate) / lens correction mode | |
@@ -21,13 +22,14 @@
 
 Use a well-lit, textured indoor room; avoid blank walls, moving screens, strong motion blur and direct sunlight. Keep the same camera stream and workspace for a run. Capture the displayed diagnostics throughout. Repeat each run at least three times and report each run separately.
 
-1. **Stationary (60 s):** initialize, place a cube and panel, hold the tablet still. Record state transitions, camera/tracking/render FPS, inliers, pose jitter, timestamp delta, CPU/heap and any lost events.
-2. **Horizontal / vertical translation (30 s each):** move 0.3–0.5 m slowly, then return to the marked start viewpoint. Record whether the pose changes, tracking failures, and image-space error of a fixed anchor relative to the live camera image at the returned viewpoint. The map's absolute scale is arbitrary in this version.
-3. **Forward/back (30 s):** move toward and away from an anchor without rotating. Record the anchor's size/depth behavior, tracking state and return error.
-4. **Rotation / tilt (30 s each):** rotate around yaw, pitch and roll axes at slow and moderate speeds. Check that the virtual projection follows the estimated viewpoint; note camera/IMU axis or rotation mismatch.
-5. **Feature loss / recovery:** briefly point at a low-texture surface, occlude the lens, then return to the original textured scene. Verify visible `DEGRADED`/`LOST`/`RECOVERING` transitions; record time to regain valid inlier-backed position. A retained last pose while `LOST` is not a successful recovery.
-6. **Camera interruption:** background/foreground the app, revoke/regrant camera permission if safe, and verify deterministic camera/session cleanup and restart.
-7. **Extended run (20 min):** move naturally, place multiple objects, leave the app rendering. Record FPS, process memory, CPU, thermal state, crash/ANR, tracking-loss count and recovery time at 1-minute intervals.
+1. **Camera framing / orientation:** record the HUD's sensor, display, preview and HAL rotate-and-crop values plus selected stream size. Check a rectangular object against its real shape; rotate the device through both landscape directions and verify the preview remains upright without requiring a manual camera rotation. Record any mismatch before continuing.
+2. **Stationary and workspace interaction (60 s):** wait for `TRACKING`; place a cube and panel in different parts of the view. Confirm each becomes visible and selected, tap/select each, drag each a short distance, pinch and twist, then use button-based resize/rotation and delete one object. Record failed hit tests, unexpected jumps, state changes, FPS, pose jitter, timestamp delta, CPU/heap and loss events. Reinitialize and confirm the session objects clear.
+3. **Horizontal / vertical translation (30 s each):** place at least one object, move 0.3–0.5 m slowly, then return to the marked start viewpoint. Record whether the pose changes and whether the object remains at the same scene location, tracking failures, and image-space error of the object relative to the live camera image at the returned viewpoint. The map's absolute scale is arbitrary in this version.
+4. **Forward/back (30 s):** move toward and away from an object without rotating. Record the object's size/depth behavior, tracking state and return error.
+5. **Rotation / tilt (30 s each):** rotate around yaw, pitch and roll axes at slow and moderate speeds. Check that the virtual projection follows the estimated viewpoint; note camera/IMU axis or rotation mismatch.
+6. **Feature loss / recovery:** briefly point at a low-texture surface, occlude the lens, then return to the original textured scene. Verify visible `DEGRADED`/`LOST`/`RECOVERING` transitions; record time to regain valid inlier-backed position. A retained last pose while `LOST` is not a successful recovery.
+7. **Camera interruption:** background/foreground the app, revoke/regrant camera permission if safe, and verify deterministic camera/session cleanup and restart.
+8. **Extended run (20 min):** move naturally, place multiple objects, leave the app rendering. Record FPS, process memory, CPU, thermal state, crash/ANR, tracking-loss count and recovery time at 1-minute intervals.
 
 ## Acceptance evidence
 
@@ -36,6 +38,8 @@ For every run, preserve the raw device log and a screen recording if possible. I
 | Test | Run 1 | Run 2 | Run 3 | Notes / evidence path |
 |---|---:|---:|---:|---|
 | Stationary tracking FPS / p95 processing time | | | | |
+| Placement / select hit-test / drag behavior | | | | |
+| Pinch scale / twist rotation / toolbar actions | | | | |
 | Horizontal return error (px median / p95) | | | | |
 | Vertical return error (px median / p95) | | | | |
 | Forward/back behavior / return error | | | | |

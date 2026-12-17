@@ -27,7 +27,7 @@ Date: 2026-12-15 (UTC)
 
 ## V0.1 implementation boundary
 
-Included in this branch: Android project/build structure; pure Kotlin spatial math and contracts with unit tests; Camera2 capability reporting and frame capture; sensor inventory/timestamps; OpenCV-based monocular visual-odometry path; gyro orientation timeline; camera-background/virtual-object OpenGL ES path; basic cube/panel placement and reset; live diagnostics; reproducible test procedures and architecture/dependency documentation.
+Included in this branch: Android project/build structure; pure Kotlin spatial math and contracts with unit tests; Camera2 capability reporting and frame capture; sensor inventory/timestamps; OpenCV-based monocular visual-odometry path; gyro orientation timeline; camera-background/virtual-object OpenGL ES path; a place/select/direct-manipulation workflow for session-only cubes and panels (ray placement, calibrated screen hit testing, camera-facing-plane dragging, pinch scale, twist rotation, delete/clear); live tracking/performance diagnostics; reproducible test procedures and architecture/dependency documentation. The workflow is implemented in source but still requires build/device validation before it can be considered usable or spatially accurate.
 
 Not claimed complete: physical-device build/install/validation; metric-scale 6DoF VIO; robust long-term SLAM; persistent mapping/relocalization; hand tracking; external agent connectivity; production readiness. These are explicit follow-up gates rather than silently simulated behavior.
 
