@@ -31,7 +31,7 @@ The Android build and CI workflow also assemble the debug APK:
 ./gradlew :app:assembleDebug
 ```
 
-**Execution status in the current coding environment:** tests and builds have not run. `./gradlew test :app:assembleDebug` was attempted, but the wrapper exits before Gradle starts because there is no `JAVA_HOME` and no `java` executable. No Kotlin compiler or Android SDK is installed, so there is no compiler-, APK-, or device-validation result to report. CI is configured to run the tests and build when a GitHub runner is available; a green CI build would still not be hardware validation.
+**Execution status:** this workspace still has no JDK/`java` or Android SDK, so the local `./gradlew test :app:assembleDebug` attempt stops before Gradle starts. GitHub Actions run `50232053652` for commit `f5b9f06` passed the JVM tests and debug-APK build. That runner result does not cover APK installation, camera alignment, provider interoperability, or physical-device behavior; hardware validation remains outstanding.
 
 ## Spatial-agent acceptance checks
 
