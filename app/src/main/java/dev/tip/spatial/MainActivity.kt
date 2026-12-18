@@ -2,7 +2,9 @@ package dev.tip.spatial
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -17,13 +19,21 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import dev.tip.core.math.Quaternion
@@ -45,6 +55,21 @@ import dev.tip.core.workspace.WorkspaceState
 import dev.tip.core.workspace.WORKSPACE_PROTOCOL_VERSION
 import dev.tip.spatial.camera.Camera2Engine
 import dev.tip.core.camera.CameraFacing
+import dev.tip.core.agent.RuleBasedSpatialModelProvider
+import dev.tip.core.agent.SpatialAction
+import dev.tip.core.agent.SpatialAgent
+import dev.tip.core.agent.SpatialAgentApproval
+import dev.tip.core.agent.SpatialAgentCancellation
+import dev.tip.core.agent.SpatialAgentCancellationToken
+import dev.tip.core.agent.SpatialAgentConfig
+import dev.tip.core.agent.SpatialAgentMemory
+import dev.tip.core.agent.SpatialAgentObservation
+import dev.tip.core.agent.SpatialAgentRunResult
+import dev.tip.core.agent.SpatialAgentRunStatus
+import dev.tip.core.agent.SpatialModelProvider
+import dev.tip.spatial.agent.OpenAiCompatibleSpatialModelProvider
+import dev.tip.spatial.agent.SharedPreferencesSpatialAgentMemory
+import dev.tip.spatial.agent.SpatialAgentSettingsStore
 import dev.tip.spatial.camera.CameraHandFrame
 import dev.tip.spatial.camera.CameraRuntimeInfo
 import dev.tip.spatial.camera.GrayCameraFrame
@@ -56,6 +81,11 @@ import dev.tip.spatial.tracking.TrackerDiagnostics
 import dev.tip.spatial.tracking.TrackingCoordinator
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -74,6 +104,23 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private lateinit var workspace: WorkspaceState
     private lateinit var poseHistory: PoseHistory
     private lateinit var trackingCoordinator: TrackingCoordinator
+    private lateinit var spatialAgentSettingsStore: SpatialAgentSettingsStore
+    private lateinit var spatialAgentMemory: SpatialAgentMemory
+
+    private val agentWorker = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "TIP-Spatial-Agent") }
+    @Volatile private var activeAgentCancellation: SpatialAgentCancellationToken? = null
+    private var agentConsoleDialog: AlertDialog? = null
+    private var agentTaskEditText: EditText? = null
+    private var agentOutputText: TextView? = null
+    private var agentRunButton: Button? = null
+    private var agentCancelButton: Button? = null
+    private var voiceInputConsentGranted = false
+    private var speechOutputEnabled = false
+    private var speechOutputGeneration = 0L
+    private var textToSpeech: TextToSpeech? = null
+    private var speechOutputReady = false
+    private var pendingSpeechText: String? = null
+    private var speechOutputButton: Button? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val displayManager by lazy { getSystemService(Context.DISPLAY_SERVICE) as DisplayManager }
@@ -89,18 +136,18 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     @Volatile private var cameraError: String? = null
     @Volatile private var cameraInfo: CameraRuntimeInfo? = null
     @Volatile private var lastHudUpdateNs = 0L
+    @Volatile private var lastCameraFrameArrivalElapsedNs = 0L
+    @Volatile private var lastTrackerUpdateElapsedNs = 0L
     @Volatile private var lastRenderedMapPoints: List<dev.tip.core.math.Vec3>? = null
     @Volatile private var surfaceTexture: android.graphics.SurfaceTexture? = null
     @Volatile private var isResumed = false
     @Volatile private var openingCamera = false
     @Volatile private var objectMode = SpatialObjectKind.CUBE
-    @Volatile private var handControlsEnabled = false
     @Volatile private var lastHandResultElapsedMs = 0L
     @Volatile private var lastHandDiagnosticsUiElapsedMs = 0L
     private var interactionMode = InteractionMode.PLACE
     private var selectedObjectId: String? = null
     private var selectedText: TextView? = null
-    private var handControlButton: Button? = null
     private var cameraSwitchButton: Button? = null
     private var requestedCameraFacing = CameraFacing.BACK
     private val handPinchGate = PinchGestureGate()
@@ -112,7 +159,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private val handFrameListener = HandTrackingListener { frame ->
         val receivedAt = SystemClock.elapsedRealtime()
         runOnUiThread {
-            if (isResumed && handControlsEnabled) handleHandFrame(frame, receivedAt)
+            if (isResumed) handleHandFrame(frame, receivedAt)
         }
     }
 
@@ -157,6 +204,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             )
 
         workspace = WorkspaceState()
+        spatialAgentSettingsStore = SpatialAgentSettingsStore(this)
+        spatialAgentMemory = SharedPreferencesSpatialAgentMemory(this)
         poseHistory = PoseHistory()
         handProvider = MediaPipeHandTrackingProvider(this)
         handProvider.onDiagnostics = {
@@ -164,7 +213,6 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             if (now - lastHandDiagnosticsUiElapsedMs >= 500L) {
                 lastHandDiagnosticsUiElapsedMs = now
                 runOnUiThread {
-                    updateHandControlButton()
                     refreshDiagnosticsText()
                 }
             }
@@ -176,6 +224,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             poseHistory = poseHistory,
         ) { snapshot ->
             trackerDiagnostics = snapshot
+            lastTrackerUpdateElapsedNs = SystemClock.elapsedRealtimeNanos()
             if (lastRenderedMapPoints !== snapshot.mapPoints) {
                 lastRenderedMapPoints = snapshot.mapPoints
                 glView.spatialRenderer.setMapPoints(snapshot.mapPoints)
@@ -211,7 +260,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         glView.onResume()
         sensorEngine.start()
-        if (handControlsEnabled) handProvider.start(handFrameListener)
+        handProvider.start(handFrameListener)
         refreshWorkspaceUi()
         maybeOpenCamera()
     }
@@ -248,14 +297,19 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         isResumed = false
         openingCamera = false
+        activeAgentCancellation?.cancel()
+        textToSpeech?.stop()
+        pendingSpeechText = null
         handProvider.stop()
         releaseHandGrab()
         handPinchGate.reset()
         lastHandResultElapsedMs = 0L
+        lastCameraFrameArrivalElapsedNs = 0L
         handOverlay.clear()
         cameraEngine.close()
         sensorEngine.stop()
         trackingCoordinator.disconnectCamera()
+        lastTrackerUpdateElapsedNs = 0L
         refreshWorkspaceUi()
         cameraInfo = null
         glView.spatialRenderer.setCameraInfo(null)
@@ -266,6 +320,14 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(refreshDiagnostics)
+        activeAgentCancellation?.cancel()
+        agentWorker.shutdownNow()
+        speechOutputEnabled = false
+        speechOutputGeneration++
+        pendingSpeechText = null
+        textToSpeech?.stop()
+        textToSpeech?.shutdown()
+        textToSpeech = null
         handProvider.close()
         trackingCoordinator.close()
         cameraEngine.shutdown()
@@ -285,21 +347,24 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         glView.spatialRenderer.setCameraInfo(info)
         handOverlay.setCameraInfo(info)
         trackingCoordinator.configure(info)
-        if (handControlsEnabled) handProvider.start(handFrameListener)
+        handProvider.start(handFrameListener)
         updateCameraSwitchButton()
         refreshWorkspaceUi()
         refreshDiagnosticsText()
     }
 
     override fun onGrayFrame(frame: GrayCameraFrame) {
-        if (isResumed) trackingCoordinator.onFrame(frame)
+        if (isResumed) {
+            lastCameraFrameArrivalElapsedNs = frame.arrivalElapsedRealtimeNs
+            trackingCoordinator.onFrame(frame)
+        }
     }
 
     override fun shouldAnalyzeHandFrame(cameraTimestampNs: Long): Boolean =
-        isResumed && handControlsEnabled && handProvider.shouldAnalyzeFrame(cameraTimestampNs)
+        isResumed && handProvider.shouldAnalyzeFrame(cameraTimestampNs)
 
     override fun onHandFrame(frame: CameraHandFrame) {
-        if (!isResumed || !handControlsEnabled) {
+        if (!isResumed) {
             frame.release()
             return
         }
@@ -384,9 +449,6 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         workflowButtons.addView(actionButton("Place") { setInteractionMode(InteractionMode.PLACE) }, weightParams())
         workflowButtons.addView(actionButton("Select / move") { setInteractionMode(InteractionMode.SELECT) }, weightParams())
-        val handButton = actionButton("Hands: Off") { toggleHandControls() }
-        handControlButton = handButton
-        workflowButtons.addView(handButton, weightParams())
         workflowButtons.addView(actionButton("Delete") { deleteSelectedObject() }, weightParams())
         workflowButtons.addView(actionButton("Clear") { clearWorkspace() }, weightParams())
         toolbar.addView(workflowButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -403,12 +465,544 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         objectButtons.addView(actionButton("Rotate +") { rotateSelectedObject(15.0) }, weightParams())
         objectButtons.addView(actionButton("Reinit") { reinitializeTracking() }, weightParams())
         toolbar.addView(objectButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+
+        val agentControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        agentControls.addView(actionButton("Spatial agent · type or speak") { showSpatialAgentConsole() }, weightParams())
+        toolbar.addView(agentControls, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         refreshWorkspaceUi()
         val toolbarParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         toolbarParams.setMargins(dp(10), dp(8), dp(10), dp(10))
         root.addView(toolbar, toolbarParams)
 
         setContentView(root)
+    }
+
+    private fun showSpatialAgentConsole() {
+        if (agentConsoleDialog?.isShowing == true) return
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Spatial agent"
+            textSize = 20f
+            setTextColor(0xFF18232A.toInt())
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(Button(this).apply {
+            text = "Provider & privacy"
+            isAllCaps = false
+            setOnClickListener { showSpatialAgentSettings() }
+        })
+        panel.addView(header)
+        panel.addView(TextView(this).apply {
+            text = "Ask TIP to place or manipulate this session's virtual objects. Placement uses the current tracked camera pose and arbitrary map units."
+            textSize = 12f
+            setTextColor(0xFF48565F.toInt())
+            setPadding(0, dp(4), 0, dp(6))
+        })
+
+        val outputScroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(0xFFF1F4F5.toInt())
+        }
+        val outputLabel = TextView(this).apply {
+            text = "Local spatial assistant is ready. Try: ‘Place a cube’, ‘Move the cube left’, or ‘List objects’."
+            textSize = 13f
+            setTextColor(0xFF162027.toInt())
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setTextIsSelectable(true)
+        }
+        agentOutputText = outputLabel
+        outputScroll.addView(outputLabel, ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT)
+        panel.addView(outputScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val taskInput = EditText(this).apply {
+            hint = "Type a spatial task…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minLines = 2
+            maxLines = 3
+            showSoftInputOnFocus = false
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        agentTaskEditText = taskInput
+        panel.addView(taskInput, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        addSpatialAgentKeyboard(panel)
+
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        controls.addView(Button(this).apply {
+            text = "Voice input"
+            isAllCaps = false
+            setOnClickListener { requestVoiceInput() }
+        }, LinearLayout.LayoutParams(0, dp(44), 1f))
+        val speechButton = Button(this).apply {
+            text = if (speechOutputEnabled) "Voice replies: on" else "Voice replies: off"
+            isAllCaps = false
+            setOnClickListener { toggleSpeechOutput() }
+        }
+        speechOutputButton = speechButton
+        controls.addView(speechButton, LinearLayout.LayoutParams(0, dp(44), 1.2f))
+        val runButton = Button(this).apply {
+            text = "Run task"
+            isAllCaps = false
+            setOnClickListener { runSpatialAgent(agentTaskEditText?.text?.toString().orEmpty()) }
+        }
+        agentRunButton = runButton
+        controls.addView(runButton, LinearLayout.LayoutParams(0, dp(44), 1.2f))
+        val stopButton = Button(this).apply {
+            text = "Stop"
+            isAllCaps = false
+            isEnabled = false
+            setOnClickListener { cancelSpatialAgent() }
+        }
+        agentCancelButton = stopButton
+        controls.addView(stopButton, LinearLayout.LayoutParams(0, dp(44), 0.8f))
+        panel.addView(controls)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(panel)
+            .create()
+        agentConsoleDialog = dialog
+        dialog.setOnDismissListener {
+            activeAgentCancellation?.cancel()
+            agentConsoleDialog = null
+            agentTaskEditText = null
+            agentOutputText = null
+            agentRunButton = null
+            agentCancelButton = null
+            speechOutputButton = null
+        }
+        dialog.setOnShowListener {
+            dialog.window?.setLayout(
+                (resources.displayMetrics.widthPixels * 0.96).toInt(),
+                (resources.displayMetrics.heightPixels * 0.90).toInt(),
+            )
+            agentTaskEditText?.requestFocus()
+        }
+        dialog.show()
+    }
+
+    private fun addSpatialAgentKeyboard(parent: LinearLayout) {
+        val rows = listOf(
+            listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
+            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
+            listOf("z", "x", "c", "v", "b", "n", "m", ".", "⌫"),
+        )
+        rows.forEach { keys ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            keys.forEach { key ->
+                row.addView(Button(this).apply {
+                    text = key
+                    textSize = 14f
+                    isAllCaps = false
+                    minWidth = 0
+                    setPadding(dp(2), 0, dp(2), 0)
+                    setOnClickListener { insertSpatialAgentKey(key) }
+                }, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                    setMargins(dp(1), dp(1), dp(1), dp(1))
+                })
+            }
+            parent.addView(row, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        listOf("Clear", "Space", "?", "⌫").forEach { key ->
+            bottomRow.addView(Button(this).apply {
+                text = key
+                textSize = 12f
+                isAllCaps = false
+                setOnClickListener {
+                    when (key) {
+                        "Clear" -> agentTaskEditText?.text?.clear()
+                        "Space" -> insertSpatialAgentKey(" ")
+                        else -> insertSpatialAgentKey(key)
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, dp(36), if (key == "Space") 3f else 1f).apply {
+                setMargins(dp(1), dp(1), dp(1), dp(1))
+            })
+        }
+        parent.addView(bottomRow, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun insertSpatialAgentKey(key: String) {
+        val field = agentTaskEditText ?: return
+        val text = field.text ?: return
+        val start = field.selectionStart.coerceAtLeast(0)
+        val end = field.selectionEnd.coerceAtLeast(start)
+        if (key == "⌫") {
+            if (start != end) text.delete(start, end)
+            else if (start > 0) text.delete(start - 1, start)
+        } else {
+            text.replace(start, end, key)
+        }
+        field.setSelection((start + if (key == "⌫") 0 else key.length).coerceIn(0, text.length))
+    }
+
+    private fun showSpatialAgentSettings() {
+        val current = spatialAgentSettingsStore.load()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(6), dp(18), dp(4))
+        }
+        val remoteProvider = CheckBox(this).apply {
+            text = "Use a configured remote HTTPS model (default: local assistant)"
+            isChecked = current.useRemoteProvider
+        }
+        content.addView(remoteProvider)
+        val endpoint = EditText(this).apply {
+            hint = "https://provider.example/v1/chat/completions"
+            setText(current.endpoint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            singleLine = true
+        }
+        content.addView(endpoint)
+        val model = EditText(this).apply {
+            hint = "Model name"
+            setText(current.model)
+            singleLine = true
+        }
+        content.addView(model)
+        val apiKey = EditText(this).apply {
+            hint = if (current.apiKey.isNullOrBlank()) "Optional provider API key" else "API key stored encrypted · blank keeps it"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            singleLine = true
+        }
+        content.addView(apiKey)
+        val clearKey = CheckBox(this).apply { text = "Remove stored API key" }
+        content.addView(clearKey)
+        val privacyText = TextView(this).apply {
+            text = "Remote-data consent (off by default): when enabled, TIP sends the task and recent action history; object IDs/names and map-space poses/scales; tracking confidence/state and coarse hand-tracking status; a camera pose only when recent; and local memory notes to this configured endpoint. Camera frames/video, raw sensor streams, and raw hand landmarks are never sent. The provider may retain submitted text; review its policy. HTTPS is required; credentials are encrypted at rest with Android Keystore and never shown in diagnostics."
+            textSize = 12f
+            setTextColor(0xFF39474F.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        content.addView(privacyText)
+        val consent = CheckBox(this).apply {
+            text = "I explicitly allow this provider to receive spatial workspace context"
+            isChecked = current.allowRemoteSpatialContext
+        }
+        endpoint.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(value: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(value: CharSequence?, start: Int, before: Int, count: Int) {
+                if (value?.toString()?.trim() != current.endpoint.trim()) consent.isChecked = false
+            }
+            override fun afterTextChanged(value: Editable?) = Unit
+        })
+        content.addView(consent)
+        val scroll = ScrollView(this).apply { addView(content) }
+        AlertDialog.Builder(this)
+            .setTitle("Spatial model and privacy")
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                try {
+                    spatialAgentSettingsStore.save(
+                        useRemoteProvider = remoteProvider.isChecked,
+                        endpoint = endpoint.text.toString(),
+                        model = model.text.toString(),
+                        newApiKey = apiKey.text.toString().takeIf { it.isNotBlank() },
+                        allowRemoteSpatialContext = consent.isChecked,
+                        clearApiKey = clearKey.isChecked,
+                    )
+                    Toast.makeText(this, "Spatial-agent settings saved on this device", Toast.LENGTH_SHORT).show()
+                } catch (error: Exception) {
+                    Toast.makeText(this, "Could not save settings: ${error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
+    }
+
+    private fun runSpatialAgent(task: String) {
+        val cleanTask = task.trim()
+        if (cleanTask.isBlank()) {
+            Toast.makeText(this, "Type a spatial task first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (activeAgentCancellation != null) {
+            Toast.makeText(this, "A spatial-agent task is already running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val settings = spatialAgentSettingsStore.load()
+        val provider: SpatialModelProvider = try {
+            if (settings.useRemoteProvider) {
+                OpenAiCompatibleSpatialModelProvider(
+                    endpoint = settings.endpoint,
+                    model = settings.model,
+                    apiKey = settings.apiKey,
+                    remoteSpatialContextConsent = settings.allowRemoteSpatialContext,
+                )
+            } else {
+                RuleBasedSpatialModelProvider()
+            }
+        } catch (_: Exception) {
+            appendSpatialAgentOutput("Provider settings are invalid. Open Provider & privacy to review the HTTPS endpoint and model name.")
+            return
+        }
+        val cancellation = SpatialAgentCancellationToken()
+        activeAgentCancellation = cancellation
+        agentRunButton?.isEnabled = false
+        agentCancelButton?.isEnabled = true
+        appendSpatialAgentOutput("Task: $cleanTask\nProvider: ${provider.displayName}\n")
+        val agent = SpatialAgent(
+            provider = provider,
+            workspace = workspace,
+            observe = {
+                val diagnostics = trackerDiagnostics ?: trackingCoordinator.currentDiagnostics()
+                val status = diagnostics.status
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val lastFrameNs = lastCameraFrameArrivalElapsedNs
+                val frameAgeNs = nowNs - lastFrameNs
+                val cameraFrameFresh = lastFrameNs > 0L && frameAgeNs in 0L..MAX_AGENT_SPATIAL_OBSERVATION_AGE_NS
+                val lastTrackerNs = lastTrackerUpdateElapsedNs
+                val trackerAgeNs = nowNs - lastTrackerNs
+                val trackerUpdateFresh = lastTrackerNs > 0L && trackerAgeNs in 0L..MAX_AGENT_SPATIAL_OBSERVATION_AGE_NS
+                val pose = if (cameraFrameFresh && trackerUpdateFresh) poseHistory.latest()?.takeIf {
+                    status.state == TrackingState.TRACKING && it.positionValid && it.orientationValid && it.state == TrackingState.TRACKING
+                }?.pose else null
+                SpatialAgentObservation(
+                    trackingState = status.state,
+                    trackingConfidence = status.confidence,
+                    cameraPose = pose,
+                    handTrackingState = handProvider.diagnostics().state,
+                    workspace = workspace.snapshot(),
+                    memoryNotes = spatialAgentMemory.notes(),
+                    mapScaleStatus = "ARBITRARY_MAP_UNITS",
+                )
+            },
+            memory = spatialAgentMemory,
+            approval = SpatialAgentApproval { action, token -> requestSpatialActionApproval(action, token) },
+            config = SpatialAgentConfig(allowRemoteSpatialContext = settings.allowRemoteSpatialContext),
+            onProgress = ::appendSpatialAgentOutput,
+        )
+        agentWorker.execute {
+            val result = try {
+                agent.run(cleanTask, cancellation)
+            } catch (error: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (activeAgentCancellation === cancellation) activeAgentCancellation = null
+                agentRunButton?.isEnabled = true
+                agentCancelButton?.isEnabled = false
+                if (result != null) {
+                    showSpatialAgentResult(result)
+                } else {
+                    appendSpatialAgentOutput("Spatial agent stopped after an internal error. Sensitive provider details are not shown.\n")
+                }
+            }
+        }
+    }
+
+    private fun showSpatialAgentResult(result: SpatialAgentRunResult) {
+        val label = when (result.status) {
+            SpatialAgentRunStatus.COMPLETED -> "Complete"
+            SpatialAgentRunStatus.NEEDS_USER_INPUT -> "Needs your input"
+            SpatialAgentRunStatus.NEEDS_APPROVAL -> "Approval required"
+            SpatialAgentRunStatus.CANCELLED -> "Stopped"
+            SpatialAgentRunStatus.FAILED -> "Not completed"
+            SpatialAgentRunStatus.LIMIT_REACHED -> "Limit reached"
+        }
+        val summary = buildString {
+            append("\n").append(label).append(": ").append(result.message)
+            result.steps.forEach { step ->
+                append("\n").append(step.index).append(". ").append(step.actionName)
+                    .append(if (step.verified) " · verified" else " · not verified")
+                    .append(" · ").append(step.message)
+            }
+            append("\n")
+        }
+        appendSpatialAgentOutput(summary)
+        if (agentConsoleDialog?.isShowing == true) speakSpatialAgentReply(result.message)
+    }
+
+    private fun appendSpatialAgentOutput(message: String) {
+        runOnUiThread {
+            val output = agentOutputText ?: return@runOnUiThread
+            val combined = (output.text.toString() + message + "\n").takeLast(MAX_AGENT_TRANSCRIPT_CHARS)
+            output.text = combined
+            (output.parent as? ScrollView)?.post { (output.parent as? ScrollView)?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun cancelSpatialAgent() {
+        val token = activeAgentCancellation
+        if (token == null) {
+            Toast.makeText(this, "No agent task is running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        token.cancel()
+        appendSpatialAgentOutput("Stop requested.\n")
+    }
+
+    private fun requestSpatialActionApproval(
+        action: SpatialAction,
+        cancellation: SpatialAgentCancellation,
+    ): Boolean {
+        val latch = CountDownLatch(1)
+        val approved = AtomicBoolean(false)
+        val expired = AtomicBoolean(false)
+        val dialogRef = AtomicReference<AlertDialog?>(null)
+        val approvalDeadlineMs = SystemClock.elapsedRealtime() + MAX_AGENT_APPROVAL_WAIT_MS
+        val registration = cancellation.onCancel {
+            runOnUiThread {
+                dialogRef.get()?.dismiss()
+                latch.countDown()
+            }
+        }
+        runOnUiThread {
+            if (cancellation.isCancelled() || expired.get() || SystemClock.elapsedRealtime() >= approvalDeadlineMs) {
+                expired.set(true)
+                latch.countDown()
+                return@runOnUiThread
+            }
+            val description = when (action) {
+                is SpatialAction.DeleteObject -> "Delete object ${action.objectId}? This cannot be undone in the current session."
+                SpatialAction.ClearWorkspace -> "Delete all virtual objects and local anchors in the current workspace? This cannot be undone in the current session."
+                else -> "Approve this spatial action?"
+            }
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Confirm destructive spatial action")
+                .setMessage(description)
+                .setPositiveButton("Approve once") { _, _ ->
+                    if (!expired.get() && SystemClock.elapsedRealtime() < approvalDeadlineMs && !cancellation.isCancelled()) {
+                        approved.set(true)
+                    }
+                    latch.countDown()
+                }
+                .setNegativeButton("Reject") { _, _ -> latch.countDown() }
+                .setOnCancelListener { latch.countDown() }
+                .create()
+            dialog.setOnDismissListener { latch.countDown() }
+            dialogRef.set(dialog)
+            dialog.show()
+        }
+        try {
+            while (!cancellation.isCancelled()) {
+                val remainingMs = approvalDeadlineMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    expired.set(true)
+                    break
+                }
+                if (latch.await(minOf(150L, remainingMs), TimeUnit.MILLISECONDS)) break
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            registration.close()
+            runOnUiThread { dialogRef.get()?.takeIf { it.isShowing }?.dismiss() }
+        }
+        return approved.get() && !cancellation.isCancelled()
+    }
+
+    private fun toggleSpeechOutput() {
+        if (speechOutputEnabled) {
+            speechOutputEnabled = false
+            speechOutputGeneration++
+            pendingSpeechText = null
+            textToSpeech?.stop()
+            textToSpeech?.shutdown()
+            textToSpeech = null
+            speechOutputReady = false
+            speechOutputButton?.text = "Voice replies: off"
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Voice replies privacy")
+            .setMessage("TIP can read its short replies aloud. The selected Android text-to-speech engine may use network processing; spoken replies may also be audible to nearby people. Enable voice replies for this session?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Enable") { _, _ ->
+                speechOutputEnabled = true
+                val generation = ++speechOutputGeneration
+                speechOutputButton?.text = "Voice replies: on"
+                textToSpeech = TextToSpeech(this) { status ->
+                    mainHandler.post {
+                        if (generation != speechOutputGeneration || !speechOutputEnabled) return@post
+                        val engine = textToSpeech ?: return@post
+                        if (status == TextToSpeech.SUCCESS) {
+                            val languageStatus = engine.setLanguage(Locale.getDefault())
+                            speechOutputReady = languageStatus != TextToSpeech.LANG_MISSING_DATA &&
+                                languageStatus != TextToSpeech.LANG_NOT_SUPPORTED
+                            if (speechOutputReady) {
+                                val pending = pendingSpeechText
+                                pendingSpeechText = null
+                                if (pending != null) speakSpatialAgentReply(pending)
+                            } else {
+                                Toast.makeText(this, "Android text-to-speech does not support this language", Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            speechOutputReady = false
+                            Toast.makeText(this, "Android text-to-speech is unavailable", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun speakSpatialAgentReply(value: String) {
+        if (!isResumed || !speechOutputEnabled) return
+        val text = value.trim().take(500)
+        if (text.isBlank()) return
+        if (!speechOutputReady) {
+            pendingSpeechText = text
+            return
+        }
+        val engine = textToSpeech ?: return
+        engine.speak(text, TextToSpeech.QUEUE_ADD, null, "tip-agent-${SystemClock.elapsedRealtime()}")
+    }
+
+    private fun requestVoiceInput() {
+        if (voiceInputConsentGranted) {
+            launchVoiceRecognition()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Voice input privacy")
+            .setMessage("Voice input opens Android's speech-recognition service. TIP requests offline recognition when available, but the selected recognizer may still process audio outside this app. No recording is made by TIP. Continue?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue") { _, _ ->
+                voiceInputConsentGranted = true
+                launchVoiceRecognition()
+            }
+            .show()
+    }
+
+    private fun launchVoiceRecognition() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a spatial task for TIP")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        try {
+            startActivityForResult(intent, VOICE_INPUT_REQUEST)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No compatible Android speech recognizer is available", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != VOICE_INPUT_REQUEST || resultCode != RESULT_OK) return
+        val transcript = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+        if (transcript.isNotBlank()) {
+            agentTaskEditText?.setText(transcript)
+            agentTaskEditText?.setSelection(transcript.length)
+        }
     }
 
     private fun actionButton(label: String, action: () -> Unit) = Button(this).apply {
@@ -425,23 +1019,6 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private fun setInteractionMode(mode: InteractionMode) {
         interactionMode = mode
         refreshWorkspaceUi()
-    }
-
-    private fun toggleHandControls() {
-        handControlsEnabled = !handControlsEnabled
-        if (handControlsEnabled) {
-            lastHandResultElapsedMs = 0L
-            if (isResumed) handProvider.start(handFrameListener)
-        } else {
-            handProvider.stop()
-            handPinchGate.reset()
-            releaseHandGrab()
-            lastHandResultElapsedMs = 0L
-            if (::handOverlay.isInitialized) handOverlay.clear()
-        }
-        updateHandControlButton()
-        refreshWorkspaceUi()
-        refreshDiagnosticsText()
     }
 
     private fun updateCameraSwitchButton() {
@@ -462,8 +1039,9 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         releaseHandGrab()
         handPinchGate.reset()
         lastHandResultElapsedMs = 0L
+        lastCameraFrameArrivalElapsedNs = 0L
         handOverlay.clear()
-        if (handControlsEnabled && ::handProvider.isInitialized) handProvider.stop()
+        if (::handProvider.isInitialized) handProvider.stop()
         cameraEngine.close()
         cameraInfo = null
         glView.spatialRenderer.setCameraInfo(null)
@@ -472,16 +1050,6 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         if (isResumed) maybeOpenCamera()
         refreshWorkspaceUi()
         refreshDiagnosticsText()
-    }
-
-    private fun updateHandControlButton() {
-        val state = handProvider.diagnostics().state
-        handControlButton?.text = when {
-            !handControlsEnabled -> "Hands: Off"
-            state == "STARTING" || state == "OFF" -> "Hands: Starting"
-            state == "ERROR" || state == "UNAVAILABLE" -> "Hands: Error"
-            else -> "Hands: On"
-        }
     }
 
     private fun setObjectMode(kind: SpatialObjectKind) {
@@ -499,12 +1067,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             InteractionMode.PLACE -> "PLACE · tap empty space to add a ${objectMode.name.lowercase()} · units are arbitrary"
             InteractionMode.SELECT -> "SELECT / MOVE · tap an object, drag to move, pinch to resize, twist to rotate"
         }
-        modeText.text = if (handControlsEnabled) {
-            "$modeInstruction · hand: pinch to grab, move wrist, release"
-        } else {
-            modeInstruction
-        }
-        updateHandControlButton()
+        modeText.text = "$modeInstruction · hand: pinch to grab, move wrist, release"
         updateCameraSwitchButton()
         selectedText?.text = selected?.let {
             "Selected: ${it.name} · ${it.kind.name.lowercase()} · scale " +
@@ -589,7 +1152,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     }
 
     private fun handleHandFrame(frame: HandFrame, receivedAtElapsedMs: Long) {
-        if (!isResumed || !handControlsEnabled || isFinishing || isDestroyed) return
+        if (!isResumed || isFinishing || isDestroyed) return
         lastHandResultElapsedMs = receivedAtElapsedMs
         val info = cameraInfo
         if (info == null || glView.width <= 0 || glView.height <= 0) {
@@ -934,6 +1497,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         val texture = surfaceTexture ?: return
         openingCamera = true
+        lastCameraFrameArrivalElapsedNs = 0L
+        lastTrackerUpdateElapsedNs = 0L
         val width = glView.width.coerceAtLeast(1)
         val height = glView.height.coerceAtLeast(1)
         cameraEngine.open(
@@ -987,7 +1552,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         val trackingFps = if (tracker.trackingFps > 0.0) format("%.1f", tracker.trackingFps) else "—"
         val renderFps = if (glView.spatialRenderer.renderFps > 0.0) format("%.1f", glView.spatialRenderer.renderFps) else "—"
         val hand = handProvider.diagnostics()
-        val handResultStale = handControlsEnabled && lastHandResultElapsedMs > 0L &&
+        val handResultStale = lastHandResultElapsedMs > 0L &&
             now - lastHandResultElapsedMs > MAX_HAND_RESULT_AGE_MS
         if (handResultStale) {
             handPinchGate.reset()
@@ -995,12 +1560,8 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             handOverlay.clear()
             lastHandResultElapsedMs = 0L
         }
-        val handState = when {
-            !handControlsEnabled -> "OFF"
-            handResultStale -> "STALE"
-            else -> hand.state
-        }
-        val handAge = if (handControlsEnabled && lastHandResultElapsedMs > 0L) {
+        val handState = if (handResultStale) "STALE" else hand.state
+        val handAge = if (lastHandResultElapsedMs > 0L) {
             "${(now - lastHandResultElapsedMs).coerceAtLeast(0L)} ms"
         } else {
             "—"
@@ -1092,6 +1653,10 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     companion object {
         private const val CAMERA_PERMISSION_REQUEST = 4101
+        private const val VOICE_INPUT_REQUEST = 4102
+        private const val MAX_AGENT_TRANSCRIPT_CHARS = 12_000
+        private const val MAX_AGENT_APPROVAL_WAIT_MS = 60_000L
+        private const val MAX_AGENT_SPATIAL_OBSERVATION_AGE_NS = 500_000_000L
         private const val MIN_INTERACTION_CONFIDENCE = 0.30
         private const val MAX_HAND_RESULT_AGE_MS = 750L
         private const val MAX_HAND_INPUT_DIMENSION = 320

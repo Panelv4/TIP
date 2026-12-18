@@ -22,7 +22,7 @@ data class GrayCameraFrame(
     }
 }
 
-/** Downsampled color input for optional hand analysis; normalized landmarks map to source dimensions. */
+/** Downsampled color input for hand analysis; normalized landmarks map to the source-image dimensions. */
 class CameraHandFrame(
     val bitmap: Bitmap,
     val sourceWidth: Int,

@@ -137,6 +137,58 @@ class MathAndCameraTest {
     }
 
     @Test
+    fun rawImageOrientedImageAndViewCoordinatesRoundTripForBothCameraFacings() {
+        val rawWidth = 640
+        val rawHeight = 480
+        val source = Vec2(127.25, 311.75)
+        for (rotation in listOf(0, 90, 180, 270)) {
+            val viewWidth = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
+            val viewHeight = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
+            for (facing in CameraFacing.entries) {
+                val transform = ImageToViewTransform.create(
+                    rawWidth,
+                    rawHeight,
+                    rotation,
+                    viewWidth,
+                    viewHeight,
+                    mirrorHorizontally = facing == CameraFacing.FRONT,
+                )
+                val oriented = transform.imageToOriented(source)
+                val restoredRaw = transform.orientedToImage(oriented)
+                val view = transform.imageToView(source)
+                val restoredView = transform.viewToImage(view)!!
+                val normalized = Vec2(source.x / rawWidth, source.y / rawHeight)
+                val normalizedView = transform.normalizedImageToView(normalized)!!
+                val restoredNormalized = transform.viewToNormalizedImage(normalizedView)!!
+                assertEquals("rotation=$rotation facing=$facing raw x", source.x, restoredRaw.x, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing raw y", source.y, restoredRaw.y, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing view x", source.x, restoredView.x, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing view y", source.y, restoredView.y, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing normalized x", normalized.x, restoredNormalized.x, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing normalized y", normalized.y, restoredNormalized.y, 1e-9)
+
+                val expectedX = if (facing == CameraFacing.FRONT) viewWidth - oriented.x else oriented.x
+                assertEquals("rotation=$rotation facing=$facing orientation x", expectedX, view.x, 1e-9)
+                assertEquals("rotation=$rotation facing=$facing orientation y", oriented.y, view.y, 1e-9)
+            }
+        }
+    }
+
+    @Test
+    fun relativeRotationIsDefinedForEverySensorDisplayAndFacingCombination() {
+        for (sensor in listOf(0, 90, 180, 270)) {
+            for (display in listOf(0, 90, 180, 270)) {
+                val back = CameraFacing.BACK.relativeDisplayRotationDegrees(sensor, display)
+                val front = CameraFacing.FRONT.relativeDisplayRotationDegrees(sensor, display)
+                assertTrue("back sensor=$sensor display=$display", back in setOf(0, 90, 180, 270))
+                assertTrue("front sensor=$sensor display=$display", front in setOf(0, 90, 180, 270))
+                assertEquals((sensor - display + 360) % 360, back)
+                assertEquals((sensor + display) % 360, front)
+            }
+        }
+    }
+
+    @Test
     fun calibratedOpenGlProjectionAndViewMatrixMatchCameraPixelTransform() {
         val intrinsics = CameraIntrinsics(
             imageWidth = 640,

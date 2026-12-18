@@ -40,7 +40,7 @@ class Camera2Engine(
         fun onGrayFrame(frame: GrayCameraFrame)
         fun onCameraError(message: String)
 
-        /** Optional, independently throttled hand-analysis input. Return true only when a slot is ready. */
+        /** Throttled hand-analysis input; return true only when the lifecycle-managed detector has a free slot. */
         fun shouldAnalyzeHandFrame(cameraTimestampNs: Long): Boolean = false
 
         /** The listener owns this bitmap lease and must call [CameraHandFrame.release] when finished. */
@@ -315,7 +315,7 @@ class Camera2Engine(
             listener.onGrayFrame(frame)
 
             // The feature tracker owns the Camera2 analysis thread. Retain at most one Image and
-            // convert it on a separate handler so optional RGB work cannot extend the VO callback.
+            // convert it on a separate handler so hand RGB work cannot extend the VO callback.
             if (handConversionInProgress.compareAndSet(false, true)) {
                 val wantsHand = isCurrentGeneration(generation) &&
                     runCatching { listener.shouldAnalyzeHandFrame(image.timestamp) }.getOrDefault(false)
