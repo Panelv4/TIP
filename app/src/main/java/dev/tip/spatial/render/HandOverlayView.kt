@@ -86,11 +86,9 @@ class HandOverlayView @JvmOverloads constructor(
         val byId = hand.landmarks.associateBy { it.id }
         val points = byId.mapNotNull { (id, landmark) ->
             if (!landmark.visible || landmark.confidence < MIN_DRAW_CONFIDENCE) return@mapNotNull null
-            val imagePixel = Vec2(
-                landmark.x * info.intrinsics.imageWidth,
-                landmark.y * info.intrinsics.imageHeight,
-            )
-            id to transform.imageToView(imagePixel)
+            val pointInView = transform.normalizedImageToView(Vec2(landmark.x, landmark.y))
+                ?: return@mapNotNull null
+            id to pointInView
         }.toMap()
 
         BONES.forEach { (from, to) ->

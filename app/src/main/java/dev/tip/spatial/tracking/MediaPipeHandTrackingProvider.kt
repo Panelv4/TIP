@@ -144,7 +144,7 @@ class MediaPipeHandTrackingProvider(context: Context) : HandTrackingProvider, Au
         return HandLandmarker.createFromOptions(appContext, options)
     }
 
-    /** Called from Camera2's serialized analysis callback before doing the optional RGB conversion. */
+    /** Called from Camera2's serialized analysis callback before doing hand RGB conversion. */
     fun shouldAnalyzeFrame(cameraTimestampNs: Long): Boolean = synchronized(lock) {
         if (!requested || landmarker == null || cameraTimestampNs <= 0L) return@synchronized false
         if (inFlight) {
