@@ -520,7 +520,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             setTextIsSelectable(true)
         }
         agentOutputText = outputLabel
-        outputScroll.addView(outputLabel, ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT)
+        outputScroll.addView(outputLabel, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         panel.addView(outputScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val taskInput = EditText(this).apply {
@@ -668,19 +668,19 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             hint = "https://provider.example/v1/chat/completions"
             setText(current.endpoint)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            singleLine = true
+            setSingleLine(true)
         }
         content.addView(endpoint)
         val model = EditText(this).apply {
             hint = "Model name"
             setText(current.model)
-            singleLine = true
+            setSingleLine(true)
         }
         content.addView(model)
         val apiKey = EditText(this).apply {
             hint = if (current.apiKey.isNullOrBlank()) "Optional provider API key" else "API key stored encrypted · blank keeps it"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            singleLine = true
+            setSingleLine(true)
         }
         content.addView(apiKey)
         val clearKey = CheckBox(this).apply { text = "Remove stored API key" }
