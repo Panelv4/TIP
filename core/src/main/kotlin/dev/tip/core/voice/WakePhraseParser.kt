@@ -33,7 +33,7 @@ object WakePhraseParser {
         var index = 0
         while (index < tokens.lastIndex && tokens[index] in FILLERS) index++
         val rest = tokens.drop(index)
-        val afterWake: List<String>? = when {
+        val afterWake = when {
             rest.size >= 3 && rest[0] == "t" && rest[1] == "i" && rest[2] == "p" -> rest.drop(3)
             rest.isNotEmpty() && rest[0] in WAKE_TOKENS -> rest.drop(1)
             else -> null
