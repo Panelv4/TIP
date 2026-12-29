@@ -5,6 +5,7 @@ import dev.tip.core.math.RigidPose
 import dev.tip.core.math.Vec3
 import dev.tip.core.tracking.TrackingState
 import dev.tip.core.workspace.AgentCommandEnvelope
+import dev.tip.core.workspace.PanelContent
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceCommand
 import dev.tip.core.workspace.WorkspaceState
@@ -48,6 +49,52 @@ class WorkspaceStateTest {
         assertTrue(cleared.snapshot.objects.isEmpty())
         assertTrue(cleared.snapshot.anchors.isEmpty())
         assertNull(cleared.snapshot.selectedObjectId)
+    }
+
+    @Test
+    fun virtualScreenPanelsCarryContentAndYoutubeSource() {
+        val workspace = WorkspaceState()
+        val pose = RigidPose(Vec3(0.0, 0.0, 1.0), Quaternion.IDENTITY)
+        val youtube = workspace.createObject(
+            SpatialObjectKind.VIRTUAL_SCREEN, pose, 10L,
+            name = "YouTube screen", panelContent = PanelContent.YOUTUBE, panelSource = "lo-fi beats",
+        )
+        assertNotNull(youtube)
+        assertEquals("lo-fi beats", youtube!!.panelSource)
+
+        val changed = workspace.apply(envelope(WorkspaceCommand.SetPanelSource(youtube.id, "jazz mix"), "source"))
+        assertTrue(changed.accepted)
+        assertEquals("jazz mix", changed.snapshot.objects.single().panelSource)
+
+        // A virtual screen without content, and a source on a calculator, are both rejected.
+        val noContent = workspace.apply(
+            envelope(
+                WorkspaceCommand.CreateObject("bad-1", "Screen", SpatialObjectKind.VIRTUAL_SCREEN, pose, WorkspaceState.defaultDimensions(SpatialObjectKind.VIRTUAL_SCREEN)),
+                "bad-content",
+            ),
+        )
+        assertFalse(noContent.accepted)
+        val calculatorSource = workspace.apply(
+            envelope(
+                WorkspaceCommand.CreateObject(
+                    "bad-2", "Calculator", SpatialObjectKind.VIRTUAL_SCREEN, pose,
+                    WorkspaceState.defaultDimensions(SpatialObjectKind.VIRTUAL_SCREEN),
+                    PanelContent.CALCULATOR, "2+2",
+                ),
+                "bad-source",
+            ),
+        )
+        assertFalse(calculatorSource.accepted)
+
+        // Changing the source of a non-YouTube panel is rejected.
+        val calculator = workspace.createObject(
+            SpatialObjectKind.VIRTUAL_SCREEN, pose, 11L,
+            name = "Calculator", panelContent = PanelContent.CALCULATOR,
+        )
+        assertNotNull(calculator)
+        val wrongKind = workspace.apply(envelope(WorkspaceCommand.SetPanelSource(calculator!!.id, "x"), "wrong-kind"))
+        assertFalse(wrongKind.accepted)
+        assertEquals(2, workspace.snapshot().objects.size)
     }
 
     @Test

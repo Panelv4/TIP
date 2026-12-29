@@ -214,6 +214,40 @@ class SpatialRenderer : GLSurfaceView.Renderer {
 
     fun currentPose(): dev.tip.core.tracking.TimedPose? = poseHistory?.latest()
 
+    /**
+     * Projects an object's four panel corners (top-left, top-right, bottom-right, bottom-left)
+     * to view pixels with the same calibrated camera used for rendering, for anchoring an
+     * Android overlay view (virtual-screen content) over the GL object. Returns null when the
+     * pose is unavailable/invalid or any corner is behind the camera — callers must hide the
+     * overlay then, mirroring how GL content disappears without a valid pose.
+     */
+    fun projectObjectCorners(objectId: String): List<Vec2>? {
+        val info = cameraInfo ?: return null
+        val history = poseHistory ?: return null
+        val poseSample = history.latest()?.takeIf { it.positionValid && it.orientationValid } ?: return null
+        val target = workspace?.snapshot()?.objects?.firstOrNull { it.id == objectId } ?: return null
+        val transform = imageToViewTransform(info, viewWidth.coerceAtLeast(1), viewHeight.coerceAtLeast(1))
+        val projection = CalibratedProjection.openGlMatrix(info.intrinsics, transform)
+        val view = CalibratedProjection.viewMatrix(poseSample.pose)
+        val viewProjection = multiply4(projection, view)
+        val halfWidth = target.dimensions.x * target.scale.x * 0.5
+        val halfHeight = target.dimensions.y * target.scale.y * 0.5
+        val localCorners = listOf(
+            Vec3(-halfWidth, halfHeight, 0.0),
+            Vec3(halfWidth, halfHeight, 0.0),
+            Vec3(halfWidth, -halfHeight, 0.0),
+            Vec3(-halfWidth, -halfHeight, 0.0),
+        )
+        val projected = ArrayList<Vec2>(localCorners.size)
+        for (local in localCorners) {
+            val world = target.pose.transformPoint(local)
+            val pointCamera = poseSample.pose.inverseTransformPoint(world)
+            if (!pointCamera.isFinite() || pointCamera.z <= 0.03) return null
+            projected += CalibratedProjection.projectToView(viewProjection, world, transform) ?: return null
+        }
+        return projected
+    }
+
     /** Hit-test object centers in the same calibrated viewport used for rendering. */
     fun hitTestObject(
         viewX: Float,
@@ -339,6 +373,7 @@ class SpatialRenderer : GLSurfaceView.Renderer {
         val (vertices, colors) = when (objectValue.kind) {
             SpatialObjectKind.CUBE -> cubeMesh(alpha, selected)
             SpatialObjectKind.PANEL -> panelMesh(alpha, selected)
+            SpatialObjectKind.VIRTUAL_SCREEN -> virtualScreenMesh(alpha, selected)
         }
         drawMesh(vertices, colors, mvp, GLES20.GL_TRIANGLES)
     }
@@ -408,6 +443,23 @@ class SpatialRenderer : GLSurfaceView.Renderer {
                 values[i * 4 + 1] = if (selected) 0.76f else 0.70f
                 values[i * 4 + 2] = if (selected) 0.22f else 0.92f
                 values[i * 4 + 3] = alpha * 0.72f
+            }
+        }
+        return vertices to colors
+    }
+
+    /** Distinct deep-blue quad for virtual screens; the selected panel is covered by its content view. */
+    private fun virtualScreenMesh(alpha: Float, selected: Boolean): Pair<FloatArray, FloatArray> {
+        val vertices = floatArrayOf(
+            -0.5f, -0.5f, 0f, 0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f,
+            -0.5f, -0.5f, 0f, 0.5f, 0.5f, 0f, -0.5f, 0.5f, 0f,
+        )
+        val colors = FloatArray(24).also { values ->
+            for (i in 0 until 6) {
+                values[i * 4] = if (selected) 0.30f else 0.10f
+                values[i * 4 + 1] = if (selected) 0.55f else 0.28f
+                values[i * 4 + 2] = if (selected) 0.85f else 0.52f
+                values[i * 4 + 3] = alpha * 0.85f
             }
         }
         return vertices to colors
