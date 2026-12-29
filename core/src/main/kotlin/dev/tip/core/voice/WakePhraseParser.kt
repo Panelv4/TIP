@@ -56,7 +56,8 @@ object WakePhraseParser {
 
     private fun tokenize(raw: String): List<String> =
         raw.lowercase()
-            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("[^a-z0-9-]"), " ")
             .split(' ')
+            .map { it.trim('-') }
             .filter { it.isNotEmpty() }
 }
