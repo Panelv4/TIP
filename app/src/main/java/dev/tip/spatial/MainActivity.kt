@@ -232,6 +232,18 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
     }
 
+    /** Keeps the anchored virtual-screen overlay glued to its GL panel while it is shown. */
+    private val panelTick = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || activePanelView == null) {
+                panelTickRunning = false
+                return
+            }
+            updateVirtualPanelTransform()
+            mainHandler.postDelayed(this, 100L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

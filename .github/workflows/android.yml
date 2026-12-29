@@ -36,7 +36,7 @@ jobs:
           lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
           diagnostic_indexes = set()
           for index, line in enumerate(lines):
-              if re.search(r"(^e: |error:|Unresolved reference|Type mismatch|Expecting )", line, re.I):
+              if re.search(r"(^e: |error:|Unresolved reference|Type mismatch|Expecting | FAILED$|AssertionError|tests completed)", line, re.I):
                   diagnostic_indexes.update(range(max(0, index - 1), min(len(lines), index + 12)))
           diagnostics = [lines[index] for index in sorted(diagnostic_indexes)]
           selected = diagnostics[-160:] + ["--- Gradle log tail ---"] + lines[-25:]
