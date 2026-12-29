@@ -18,6 +18,7 @@ import dev.tip.core.math.Quaternion
 import dev.tip.core.math.RigidPose
 import dev.tip.core.math.Vec3
 import dev.tip.core.tracking.TrackingState
+import dev.tip.core.workspace.PanelContent
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceState
 import org.junit.Assert.assertEquals
@@ -69,6 +70,89 @@ class SpatialAgentTest {
         invalidReplies.forEach { reply ->
             assertTrue("should reject $reply", SpatialActionParser.parse(reply) is SpatialActionParseResult.Rejected)
         }
+    }
+
+    @Test
+    fun strictParserAcceptsVirtualPanelActionsAndRejectsBadOnes() {
+        val open = SpatialActionParser.parse(
+            """{"version":1,"action":"open_virtual_panel","arguments":{"content":"youtube","source":"lo-fi beats"}}""",
+        )
+        assertTrue(open is SpatialActionParseResult.Accepted)
+        assertEquals(
+            SpatialAction.OpenVirtualPanel(PanelContent.YOUTUBE, "YouTube screen", "lo-fi beats"),
+            (open as SpatialActionParseResult.Accepted).decision.action,
+        )
+
+        val setSource = SpatialActionParser.parse(
+            """{"version":1,"action":"set_panel_source","arguments":{"object_id":"panel-1","source":"jazz mix"}}""",
+        )
+        assertTrue(setSource is SpatialActionParseResult.Accepted)
+        assertEquals(
+            SpatialAction.SetPanelSource("panel-1", "jazz mix"),
+            (setSource as SpatialActionParseResult.Accepted).decision.action,
+        )
+
+        val invalidReplies = listOf(
+            """{"version":1,"action":"open_virtual_panel","arguments":{"content":"browser","source":"https://example.com"}}""",
+            """{"version":1,"action":"open_virtual_panel","arguments":{"content":"calculator","source":"2+2"}}""",
+            """{"version":1,"action":"open_virtual_panel","arguments":{"content":"youtube","url":"https://example.com"}}""",
+            """{"version":1,"action":"open_virtual_panel","arguments":{"content":"youtube","source":""}}""",
+            """{"version":1,"action":"set_panel_source","arguments":{"object_id":"panel-1"}}""",
+            """{"version":1,"action":"place_object","arguments":{"kind":"virtual_screen","name":"screen"}}""",
+        )
+        invalidReplies.forEach { reply ->
+            assertTrue("should reject $reply", SpatialActionParser.parse(reply) is SpatialActionParseResult.Rejected)
+        }
+    }
+
+    @Test
+    fun localAgentOpensVirtualCalculatorPanel() {
+        val workspace = WorkspaceState()
+        val pose = RigidPose(Vec3(1.0, 2.0, -3.0), Quaternion.IDENTITY)
+        val agent = SpatialAgent(
+            provider = RuleBasedSpatialModelProvider(),
+            workspace = workspace,
+            observe = { observation(workspace, pose) },
+            memory = InMemorySpatialAgentMemory(),
+        )
+
+        val result = agent.run("open a virtual calculator", SpatialAgentCancellationToken())
+
+        assertEquals(SpatialAgentRunStatus.COMPLETED, result.status)
+        assertEquals(1, result.verifiedActionCount)
+        val panel = workspace.snapshot().objects.single()
+        assertEquals(SpatialObjectKind.VIRTUAL_SCREEN, panel.kind)
+        assertEquals(PanelContent.CALCULATOR, panel.panelContent)
+        assertEquals(null, panel.panelSource)
+    }
+
+    @Test
+    fun localAgentPlaysYouTubeQueryOnVirtualScreenAndCanChangeSource() {
+        val workspace = WorkspaceState()
+        val pose = RigidPose(Vec3(1.0, 2.0, -3.0), Quaternion.IDENTITY)
+        val agent = SpatialAgent(
+            provider = RuleBasedSpatialModelProvider(),
+            workspace = workspace,
+            observe = { observation(workspace, pose) },
+            memory = InMemorySpatialAgentMemory(),
+        )
+
+        val first = agent.run("play lo-fi beats on youtube", SpatialAgentCancellationToken())
+        assertEquals(SpatialAgentRunStatus.COMPLETED, first.status)
+        val panel = workspace.snapshot().objects.single()
+        assertEquals(PanelContent.YOUTUBE, panel.panelContent)
+        assertEquals("lo-fi beats", panel.panelSource)
+
+        val secondAgent = SpatialAgent(
+            provider = RuleBasedSpatialModelProvider(),
+            workspace = workspace,
+            observe = { observation(workspace, pose) },
+            memory = InMemorySpatialAgentMemory(),
+        )
+        val second = secondAgent.run("play jazz mix on youtube", SpatialAgentCancellationToken())
+        assertEquals(SpatialAgentRunStatus.COMPLETED, second.status)
+        assertEquals(1, workspace.snapshot().objects.size)
+        assertEquals("jazz mix", workspace.snapshot().objects.single().panelSource)
     }
 
     @Test

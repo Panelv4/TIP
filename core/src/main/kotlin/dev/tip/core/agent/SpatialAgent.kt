@@ -4,7 +4,9 @@ import dev.tip.core.math.Quaternion
 import dev.tip.core.math.RigidPose
 import dev.tip.core.math.Vec3
 import dev.tip.core.tracking.TrackingState
+import dev.tip.core.voice.VoiceCommandRouter
 import dev.tip.core.workspace.AgentCommandEnvelope
+import dev.tip.core.workspace.PanelContent
 import dev.tip.core.workspace.SpatialObject
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceCommand
@@ -49,6 +51,25 @@ sealed interface SpatialAction {
 
     data class RotateObject(val objectId: String, val degrees: Double) : SpatialAction {
         override val type = "rotate_object"
+    }
+
+    /**
+     * Opens an interactive virtual-screen panel in the scene. Placement rules are identical
+     * to [PlaceObject] (fresh TRACKING pose, arbitrary map units). [source] is only meaningful
+     * for YouTube panels: a search query, URL, or video id.
+     */
+    data class OpenVirtualPanel(
+        val content: PanelContent,
+        val name: String,
+        val source: String? = null,
+        val distance: Double = 0.9,
+        val offsetX: Double = 0.0,
+        val offsetY: Double = 0.0,
+    ) : SpatialAction { override val type = "open_virtual_panel" }
+
+    /** Changes what an existing YouTube virtual panel is playing. */
+    data class SetPanelSource(val objectId: String, val source: String) : SpatialAction {
+        override val type = "set_panel_source"
     }
 
     data class SelectObject(val objectId: String?) : SpatialAction { override val type = "select_object" }
@@ -220,7 +241,7 @@ data class SpatialAgentRunResult(
     val steps: List<SpatialAgentStep>,
 ) {
     val verifiedActionCount: Int get() = steps.count {
-        it.verified && it.actionName in setOf("place_object", "translate_object", "resize_object", "rotate_object", "select_object", "delete_object", "clear_workspace")
+        it.verified && it.actionName in setOf("place_object", "translate_object", "resize_object", "rotate_object", "select_object", "delete_object", "clear_workspace", "open_virtual_panel", "set_panel_source")
     }
 }
 
@@ -372,7 +393,7 @@ class SpatialAgent(
             if (System.nanoTime() >= deadlineNs) {
                 return result(SpatialAgentRunStatus.LIMIT_REACHED, "Spatial agent time limit reached before the action was applied.", steps)
             }
-            if (decision.action is SpatialAction.PlaceObject && createdCount >= config.maxObjectsCreatedPerRun) {
+            if ((decision.action is SpatialAction.PlaceObject || decision.action is SpatialAction.OpenVirtualPanel) && createdCount >= config.maxObjectsCreatedPerRun) {
                 return result(SpatialAgentRunStatus.LIMIT_REACHED, "Object-creation limit reached for this run.", steps)
             }
 
@@ -392,7 +413,7 @@ class SpatialAgent(
                 addStep(steps, stepIndex, decision.action, applyResult.failure, verified = false, startedNs = stepStartedNs)
                 return result(SpatialAgentRunStatus.FAILED, applyResult.failure, steps)
             }
-            if (decision.action is SpatialAction.PlaceObject) createdCount++
+            if (decision.action is SpatialAction.PlaceObject || decision.action is SpatialAction.OpenVirtualPanel) createdCount++
 
             val after = try {
                 observe()
@@ -450,6 +471,35 @@ class SpatialAgent(
                 )
                 if (applied.failure != null) applied else applied.copy(objectId = id)
             }
+            is SpatialAction.OpenVirtualPanel -> {
+                if (!before.hasCurrentCameraPose || cameraPose == null) {
+                    return ApplyResult("Placement requires a current TRACKING camera pose.", failure = "Placement requires a current TRACKING camera pose.")
+                }
+                val id = "spatial-${UUID.randomUUID()}"
+                val local = Vec3(action.offsetX, action.offsetY, action.distance)
+                val objectPose = RigidPose(cameraPose.transformPoint(local), cameraPose.orientation.normalized())
+                val applied = command(
+                    WorkspaceCommand.CreateObject(
+                        objectId = id,
+                        name = action.name.trim(),
+                        kind = SpatialObjectKind.VIRTUAL_SCREEN,
+                        pose = objectPose,
+                        dimensions = WorkspaceState.defaultDimensions(SpatialObjectKind.VIRTUAL_SCREEN),
+                        panelContent = action.content,
+                        panelSource = action.source,
+                    ),
+                )
+                if (applied.failure != null) applied else applied.copy(objectId = id)
+            }
+            is SpatialAction.SetPanelSource -> {
+                val objectValue = before.workspace.objects.firstOrNull { it.id == action.objectId }
+                    ?: return ApplyResult("Object ${action.objectId} no longer exists.", failure = "Object ${action.objectId} no longer exists.")
+                if (objectValue.panelContent != PanelContent.YOUTUBE) {
+                    return ApplyResult("Only a YouTube virtual panel can change its source.", failure = "Only a YouTube virtual panel can change its source.")
+                }
+                val applied = command(WorkspaceCommand.SetPanelSource(action.objectId, action.source))
+                if (applied.failure != null) applied else applied.copy(objectId = action.objectId)
+            }
             is SpatialAction.TranslateObject -> {
                 if (!before.hasCurrentCameraPose || cameraPose == null) {
                     return ApplyResult("Moving an object requires a current TRACKING camera pose.", failure = "Moving an object requires a current TRACKING camera pose.")
@@ -501,6 +551,10 @@ class SpatialAgent(
         after: SpatialAgentObservation,
     ): Boolean = when (action) {
         is SpatialAction.PlaceObject -> objectId != null && after.workspace.objects.any { it.id == objectId }
+        is SpatialAction.OpenVirtualPanel -> objectId != null && after.workspace.objects.any {
+            it.id == objectId && it.kind == SpatialObjectKind.VIRTUAL_SCREEN && it.panelContent == action.content
+        }
+        is SpatialAction.SetPanelSource -> after.workspace.objects.firstOrNull { it.id == objectId }?.panelSource == action.source
         is SpatialAction.TranslateObject -> after.workspace.objects.firstOrNull { it.id == objectId }?.pose?.position?.let { near(it, expected, 1e-6) } ?: false
         is SpatialAction.ResizeObject -> after.workspace.objects.firstOrNull { it.id == objectId }?.scale?.let { near(it, expected, 1e-6) } ?: false
         is SpatialAction.RotateObject -> after.workspace.objects.firstOrNull { it.id == objectId }?.pose?.orientation
@@ -534,6 +588,22 @@ class SpatialAgent(
             !action.degrees.isFinite() || abs(action.degrees) > MAX_ROTATION_DEGREES -> "rotation is outside the supported range"
             else -> null
         }
+        is SpatialAction.OpenVirtualPanel -> {
+            val source = action.source
+            when {
+                action.name.isBlank() || action.name.length > MAX_OBJECT_NAME_LENGTH -> "panel name must contain 1..$MAX_OBJECT_NAME_LENGTH characters"
+                !action.distance.isFinite() || action.distance !in MIN_PLACEMENT_DISTANCE..MAX_PLACEMENT_DISTANCE -> "placement distance is outside the supported arbitrary-unit range"
+                !action.offsetX.isFinite() || !action.offsetY.isFinite() || abs(action.offsetX) > MAX_PLACEMENT_OFFSET || abs(action.offsetY) > MAX_PLACEMENT_OFFSET -> "placement offset is outside the supported range"
+                source != null && (source.isBlank() || source.length > MAX_PANEL_SOURCE_LENGTH || source.any { it == '\n' || it == '\r' }) -> "panel source is invalid"
+                action.content != PanelContent.YOUTUBE && source != null -> "only YouTube panels may carry a source"
+                else -> null
+            }
+        }
+        is SpatialAction.SetPanelSource -> when {
+            action.objectId.isBlank() || action.objectId.length > MAX_ID_LENGTH -> "object id is invalid"
+            action.source.isBlank() || action.source.length > MAX_PANEL_SOURCE_LENGTH || action.source.any { it == '\n' || it == '\r' } -> "panel source is invalid"
+            else -> null
+        }
         is SpatialAction.SelectObject -> if (action.objectId != null && (action.objectId.isBlank() || action.objectId.length > MAX_ID_LENGTH)) "object id is invalid" else null
         is SpatialAction.DeleteObject -> if (action.objectId.isBlank() || action.objectId.length > MAX_ID_LENGTH) "object id is invalid" else null
         is SpatialAction.Say -> if (action.text.isBlank() || action.text.length > MAX_MESSAGE_LENGTH) "message is empty or too long" else null
@@ -560,6 +630,8 @@ class SpatialAgent(
 
     private fun historyTag(action: SpatialAction): String = when (action) {
         is SpatialAction.PlaceObject -> "${action.type}:${action.kind.name.lowercase()}"
+        is SpatialAction.OpenVirtualPanel -> "${action.type}:${action.content.name.lowercase()}"
+        is SpatialAction.SetPanelSource -> "${action.type}:${action.objectId}"
         is SpatialAction.TranslateObject -> "${action.type}:${action.objectId}"
         is SpatialAction.ResizeObject -> "${action.type}:${action.objectId}"
         is SpatialAction.RotateObject -> "${action.type}:${action.objectId}"
@@ -610,6 +682,7 @@ class SpatialAgent(
         const val MAX_HISTORY_ENTRY_LENGTH = 300
         const val MAX_MESSAGE_LENGTH = 500
         const val MAX_OBJECT_NAME_LENGTH = 80
+        const val MAX_PANEL_SOURCE_LENGTH = SpatialObject.MAX_PANEL_SOURCE_LENGTH
         const val MAX_ID_LENGTH = 96
         const val MAX_MEMORY_NOTE_LENGTH = 500
         const val MIN_PLACEMENT_DISTANCE = 0.2
@@ -651,6 +724,49 @@ class RuleBasedSpatialModelProvider : SpatialModelProvider {
         if (taskAsksForInventory) {
             return if (previous.contains("query_workspace")) SpatialAgentDecision(SpatialAction.Done("Workspace status reported."))
             else SpatialAgentDecision(SpatialAction.QueryWorkspace)
+        }
+
+        // Virtual panels first: these phrases must not fall through to plain cube/panel placement.
+        val mentionsCalculator = "calculator" in lower
+        val mentionsYouTube = "youtube" in lower || "you tube" in lower
+        val mentionsVirtualScreen = "virtual screen" in lower || "virtual panel" in lower ||
+            "on the screen" in lower || "on screen" in lower
+        if (mentionsCalculator) {
+            return if (previous.contains("open_virtual_panel:calculator")) {
+                SpatialAgentDecision(SpatialAction.Done("The virtual calculator panel is already open."))
+            } else {
+                SpatialAgentDecision(
+                    SpatialAction.OpenVirtualPanel(PanelContent.CALCULATOR, "Calculator"),
+                    "Opening the virtual calculator panel in the tracked scene.",
+                )
+            }
+        }
+        if (mentionsYouTube || (mentionsVirtualScreen && VoiceCommandRouter.extractYoutubeQuery(task) != null)) {
+            val source = VoiceCommandRouter.extractYoutubeQuery(task)
+            val existingYouTubePanel = obs.workspace.objects.firstOrNull { it.panelContent == PanelContent.YOUTUBE }
+            val selected = obs.workspace.objects.firstOrNull { it.id == obs.workspace.selectedObjectId }
+            val targetPanel = if (selected?.panelContent == PanelContent.YOUTUBE) selected else existingYouTubePanel
+            if (targetPanel != null && source != null && targetPanel.panelSource != source &&
+                !previous.contains("set_panel_source:${targetPanel.id}") &&
+                !previous.contains("open_virtual_panel:youtube")
+            ) {
+                return SpatialAgentDecision(
+                    SpatialAction.SetPanelSource(targetPanel.id, source),
+                    "Playing '$source' on the virtual screen.",
+                )
+            }
+            if (previous.contains("open_virtual_panel:youtube") || previous.contains("set_panel_source:")) {
+                return SpatialAgentDecision(SpatialAction.Done("The virtual YouTube screen is playing."))
+            }
+            return SpatialAgentDecision(
+                SpatialAction.OpenVirtualPanel(PanelContent.YOUTUBE, "YouTube screen", source),
+                if (source != null) "Opening a virtual YouTube screen playing '$source'." else "Opening a virtual YouTube screen.",
+            )
+        }
+        if (mentionsVirtualScreen) {
+            return SpatialAgentDecision(
+                SpatialAction.AskUser("Which virtual screen should I open: the calculator, or YouTube?"),
+            )
         }
 
         val createIntent = listOf("add", "create", "place", "put", "make").any { word ->
@@ -725,16 +841,20 @@ class RuleBasedSpatialModelProvider : SpatialModelProvider {
 
         if (lower in setOf("help", "what can you do", "hello", "hi", "hey")) {
             return if (previous.contains("say:")) SpatialAgentDecision(SpatialAction.Done("I answered with the available spatial commands."))
-            else SpatialAgentDecision(SpatialAction.Say("I can place a cube or panel, move/resize/rotate/select objects, list the scene, and save a note locally. Placement needs active visual tracking; distances are arbitrary map units."))
+            else SpatialAgentDecision(SpatialAction.Say("I can place a cube or panel, open a virtual calculator or YouTube screen, move/resize/rotate/select objects, list the scene, and save a note locally. Placement needs active visual tracking; distances are arbitrary map units."))
         }
         return SpatialAgentDecision(
-            SpatialAction.AskUser("I can place a cube or panel, manipulate a selected object, list the workspace, or remember a note on this device. What would you like me to do?"),
+            SpatialAction.AskUser("I can place a cube or panel, open a virtual calculator or YouTube screen, manipulate a selected object, list the workspace, or remember a note on this device. What would you like me to do?"),
         )
     }
 
     private fun findNamedObject(objects: List<SpatialObject>, task: String): SpatialObject? =
         objects.firstOrNull { obj -> task.contains(obj.name.lowercase()) }
             ?: when {
+                "calculator" in task -> objects.firstOrNull { it.panelContent == PanelContent.CALCULATOR }
+                "youtube" in task -> objects.firstOrNull { it.panelContent == PanelContent.YOUTUBE }
+                "virtual screen" in task || "virtual panel" in task || "screen" in task ->
+                    objects.firstOrNull { it.kind == SpatialObjectKind.VIRTUAL_SCREEN }
                 "cube" in task || "box" in task -> objects.firstOrNull { it.kind == SpatialObjectKind.CUBE }
                 "panel" in task || "board" in task -> objects.firstOrNull { it.kind == SpatialObjectKind.PANEL }
                 else -> null

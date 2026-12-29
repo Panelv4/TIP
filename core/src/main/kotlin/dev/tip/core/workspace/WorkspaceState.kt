@@ -17,6 +17,7 @@ class WorkspaceState {
         }
         val message = when (val command = envelope.command) {
             is WorkspaceCommand.CreateObject -> create(command, envelope.issuedAtNs)
+            is WorkspaceCommand.SetPanelSource -> setPanelSource(command)
             is WorkspaceCommand.MoveObject -> move(command)
             is WorkspaceCommand.ResizeObject -> resize(command)
             is WorkspaceCommand.SelectObject -> select(command)
@@ -37,8 +38,14 @@ class WorkspaceState {
         kind: SpatialObjectKind,
         pose: RigidPose,
         createdAtNs: Long,
-        name: String = if (kind == SpatialObjectKind.CUBE) "Cube" else "Panel",
+        name: String = when (kind) {
+            SpatialObjectKind.CUBE -> "Cube"
+            SpatialObjectKind.PANEL -> "Panel"
+            SpatialObjectKind.VIRTUAL_SCREEN -> "Virtual screen"
+        },
         dimensions: dev.tip.core.math.Vec3 = defaultDimensions(kind),
+        panelContent: PanelContent? = null,
+        panelSource: String? = null,
     ): SpatialObject? {
         val id = UUID.randomUUID().toString()
         val result = apply(
@@ -46,7 +53,7 @@ class WorkspaceState {
                 WORKSPACE_PROTOCOL_VERSION,
                 "local-$id",
                 createdAtNs,
-                WorkspaceCommand.CreateObject(id, name, kind, pose, dimensions),
+                WorkspaceCommand.CreateObject(id, name, kind, pose, dimensions, panelContent, panelSource),
             ),
         )
         return if (result.accepted) result.snapshot.objects.firstOrNull { it.id == id } else null
@@ -87,6 +94,9 @@ class WorkspaceState {
         if (objects.containsKey(command.objectId) || objects.size >= 200) return null
         if (!command.pose.isFinite()) return null
         if (!withinDimensions(command.dimensions)) return null
+        if ((command.panelContent != null) != (command.kind == SpatialObjectKind.VIRTUAL_SCREEN)) return null
+        if (command.panelContent != PanelContent.YOUTUBE && command.panelSource != null) return null
+        if (command.panelSource != null && !isValidPanelSource(command.panelSource)) return null
         val anchorId = "anchor:${command.objectId}"
         val objectValue = SpatialObject(
             id = command.objectId,
@@ -95,6 +105,8 @@ class WorkspaceState {
             pose = command.pose,
             dimensions = command.dimensions,
             anchorId = anchorId,
+            panelContent = command.panelContent,
+            panelSource = command.panelSource,
         )
         objects[objectValue.id] = objectValue
         anchors[anchorId] = SpatialAnchor(
@@ -108,6 +120,18 @@ class WorkspaceState {
         selectedObjectId = objectValue.id
         return "Created ${objectValue.kind.name.lowercase()} ${objectValue.id}"
     }
+
+    private fun setPanelSource(command: WorkspaceCommand.SetPanelSource): String? {
+        val objectValue = objects[command.objectId] ?: return null
+        if (objectValue.panelContent != PanelContent.YOUTUBE) return null
+        if (!isValidPanelSource(command.source)) return null
+        objects[command.objectId] = objectValue.copy(panelSource = command.source)
+        return "Set panel source for ${objectValue.name}"
+    }
+
+    private fun isValidPanelSource(source: String): Boolean =
+        source.isNotBlank() && source.length <= SpatialObject.MAX_PANEL_SOURCE_LENGTH &&
+            source.none { it == '\n' || it == '\r' }
 
     private fun move(command: WorkspaceCommand.MoveObject): String? {
         val objectValue = objects[command.objectId] ?: return null
@@ -164,7 +188,7 @@ class WorkspaceState {
     companion object {
         fun defaultDimensions(kind: SpatialObjectKind) = when (kind) {
             SpatialObjectKind.CUBE -> dev.tip.core.math.Vec3(0.12, 0.12, 0.12)
-            SpatialObjectKind.PANEL -> dev.tip.core.math.Vec3(0.55, 0.34, 0.025)
+            SpatialObjectKind.PANEL, SpatialObjectKind.VIRTUAL_SCREEN -> dev.tip.core.math.Vec3(0.55, 0.34, 0.025)
         }
     }
 }

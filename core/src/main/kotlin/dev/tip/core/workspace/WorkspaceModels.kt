@@ -6,7 +6,11 @@ import dev.tip.core.math.Vec3
 const val TIP_WORLD_FRAME_V1 = "tip.world.v1"
 const val WORKSPACE_PROTOCOL_VERSION = 1
 
-enum class SpatialObjectKind { CUBE, PANEL }
+enum class SpatialObjectKind { CUBE, PANEL, VIRTUAL_SCREEN }
+
+/** Interactive content hosted by a [SpatialObjectKind.VIRTUAL_SCREEN] object. Session-only, like the workspace itself. */
+enum class PanelContent { CALCULATOR, YOUTUBE }
+
 enum class AnchorTrackingStatus { TRACKING, DEGRADED, LOST }
 
 data class SpatialObject(
@@ -19,11 +23,33 @@ data class SpatialObject(
     val scale: Vec3 = Vec3(1.0, 1.0, 1.0),
     val groupId: String? = null,
     val anchorId: String,
+    /**
+     * Interactive content; non-null exactly for [SpatialObjectKind.VIRTUAL_SCREEN] objects.
+     * [panelSource] is the YouTube query/URL/video-id for YouTube panels (null = no source yet);
+     * it is always null for calculators and plain panels.
+     */
+    val panelContent: PanelContent? = null,
+    val panelSource: String? = null,
 ) {
     init {
         require(id.isNotBlank() && name.isNotBlank() && anchorId.isNotBlank())
         require(dimensions.isFinite() && dimensions.x > 0.0 && dimensions.y > 0.0 && dimensions.z > 0.0)
         require(scale.isFinite() && scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0)
+        require((panelContent != null) == (kind == SpatialObjectKind.VIRTUAL_SCREEN)) {
+            "Panel content is required exactly for virtual-screen objects."
+        }
+        if (panelContent != PanelContent.YOUTUBE) {
+            require(panelSource == null) { "Only YouTube panels carry a panel source." }
+        }
+        if (panelSource != null) {
+            require(panelSource.isNotBlank() && panelSource.length <= MAX_PANEL_SOURCE_LENGTH && panelSource.none { it == '\n' || it == '\r' }) {
+                "Panel source must be 1..$MAX_PANEL_SOURCE_LENGTH characters without line breaks."
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_PANEL_SOURCE_LENGTH = 500
     }
 }
 
@@ -63,7 +89,12 @@ sealed interface WorkspaceCommand {
         val kind: SpatialObjectKind,
         val pose: RigidPose,
         val dimensions: Vec3,
+        val panelContent: PanelContent? = null,
+        val panelSource: String? = null,
     ) : WorkspaceCommand
+
+    /** Sets the YouTube query/URL/video-id shown by an existing YouTube virtual panel. */
+    data class SetPanelSource(val objectId: String, val source: String) : WorkspaceCommand
 
     data class MoveObject(val objectId: String, val pose: RigidPose) : WorkspaceCommand
     data class ResizeObject(val objectId: String, val scale: Vec3) : WorkspaceCommand

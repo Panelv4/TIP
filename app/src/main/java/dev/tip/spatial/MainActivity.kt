@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
@@ -20,6 +21,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.text.Editable
 import android.text.InputType
@@ -49,6 +51,7 @@ import dev.tip.core.tracking.PoseHistory
 import dev.tip.core.tracking.TimedPose
 import dev.tip.core.tracking.TrackingState
 import dev.tip.core.workspace.AgentCommandEnvelope
+import dev.tip.core.workspace.PanelContent
 import dev.tip.core.workspace.SpatialObjectKind
 import dev.tip.core.workspace.WorkspaceCommand
 import dev.tip.core.workspace.WorkspaceState
@@ -73,8 +76,15 @@ import dev.tip.spatial.agent.SpatialAgentSettingsStore
 import dev.tip.spatial.camera.CameraHandFrame
 import dev.tip.spatial.camera.CameraRuntimeInfo
 import dev.tip.spatial.camera.GrayCameraFrame
+import dev.tip.core.voice.VoiceCommand
+import dev.tip.core.voice.VoiceCommandRouter
 import dev.tip.spatial.render.HandOverlayView
 import dev.tip.spatial.render.SpatialGlView
+import dev.tip.spatial.voice.TipVoiceBus
+import dev.tip.spatial.voice.TipVoiceSettings
+import dev.tip.spatial.voice.TipWakeWordService
+import dev.tip.spatial.virtual.CalculatorPanelView
+import dev.tip.spatial.virtual.YoutubePanelView
 import dev.tip.spatial.sensors.MotionSensorEngine
 import dev.tip.spatial.tracking.MediaPipeHandTrackingProvider
 import dev.tip.spatial.tracking.TrackerDiagnostics
@@ -121,6 +131,20 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private var speechOutputReady = false
     private var pendingSpeechText: String? = null
     private var speechOutputButton: Button? = null
+    private var statusPill: TextView? = null
+    private var micOrbButton: Button? = null
+    private var panelLayer: FrameLayout? = null
+    private var activePanelView: View? = null
+    private var activePanelObjectId: String? = null
+    private var activePanelSource: String? = null
+    private var activeYoutubeView: YoutubePanelView? = null
+    private var hiddenPanelObjectId: String? = null
+    private var wakeToggleButton: Button? = null
+    private var diagnosticsVisible = false
+    private var speakNextAgentResult = false
+    private var panelTickRunning = false
+    private var pendingMicAction: (() -> Unit)? = null
+    private var pendingMicWantsNotifications = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val displayManager by lazy { getSystemService(Context.DISPLAY_SERVICE) as DisplayManager }
@@ -163,6 +187,23 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
     }
 
+    private val tipVoiceBusListener = object : TipVoiceBus.Listener {
+        override fun onCommand(command: String) {
+            runOnUiThread { if (isResumed) handleVoiceTranscript(command) }
+        }
+
+        override fun onPartial(text: String) {
+            runOnUiThread { setMicOrbLabel(text.take(18)) }
+        }
+
+        override fun onError(message: String) {
+            runOnUiThread {
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                refreshMicOrbLabel()
+            }
+        }
+    }
+
     private var downX = 0f
     private var downY = 0f
     private var gestureObjectId: String? = null
@@ -188,6 +229,18 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             if (isFinishing || isDestroyed) return
             refreshDiagnosticsText()
             mainHandler.postDelayed(this, 500L)
+        }
+    }
+
+    /** Keeps the anchored virtual-screen overlay glued to its GL panel while it is shown. */
+    private val panelTick = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || activePanelView == null) {
+                panelTickRunning = false
+                return
+            }
+            updateVirtualPanelTransform()
+            mainHandler.postDelayed(this, 100L)
         }
     }
 
@@ -320,6 +373,11 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(refreshDiagnostics)
+        mainHandler.removeCallbacks(panelTick)
+        if (TipVoiceBus.listener === tipVoiceBusListener) TipVoiceBus.listener = null
+        activeYoutubeView?.destroyView()
+        activeYoutubeView = null
+        activePanelView = null
         activeAgentCancellation?.cancel()
         agentWorker.shutdownNow()
         speechOutputEnabled = false
@@ -382,6 +440,23 @@ class MainActivity : Activity(), Camera2Engine.Listener {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == MIC_PERMISSION_REQUEST) {
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                onMicPermissionReady()
+            } else {
+                pendingMicAction = null
+                pendingMicWantsNotifications = false
+                Toast.makeText(this, "Microphone permission denied — voice input is unavailable", Toast.LENGTH_LONG).show()
+                refreshMicOrbLabel()
+            }
+            return
+        }
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            // Optional permission: only affects whether the wake-service controls are shown.
+            onMicPermissionReady(force = true)
+            return
+        }
         if (requestCode == CAMERA_PERMISSION_REQUEST) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
                 cameraError = null
@@ -400,6 +475,10 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         handOverlay.setCameraInfo(cameraInfo)
         root.addView(handOverlay, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
 
+        // Layer for anchored virtual-screen content views (calculator / YouTube panels).
+        panelLayer = FrameLayout(this).apply { isClickable = false }
+        root.addView(panelLayer, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+
         diagnosticsText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 10f
@@ -410,8 +489,31 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             isClickable = false
         }
         val diagnosticsParams = FrameLayout.LayoutParams(dp(440), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START)
-        diagnosticsParams.setMargins(dp(10), dp(10), dp(10), dp(8))
+        diagnosticsParams.setMargins(dp(10), dp(52), dp(10), dp(8))
+        diagnosticsText.visibility = View.GONE
         root.addView(diagnosticsText, diagnosticsParams)
+
+        // Minimal tracking status pill; tapping toggles the full diagnostics block.
+        statusPill = TextView(this).apply {
+            text = "● STARTING"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(0xCC12171D.toInt())
+                setStroke(dp(1), 0xFF3E7C8C.toInt())
+            }
+            setOnClickListener {
+                diagnosticsVisible = !diagnosticsVisible
+                diagnosticsText.visibility = if (diagnosticsVisible) View.VISIBLE else View.GONE
+            }
+        }
+        val pillParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        pillParams.setMargins(0, dp(10), 0, 0)
+        root.addView(statusPill, pillParams)
 
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -434,50 +536,370 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         }
         toolbar.addView(selectedText, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
 
-        val cameraControls = LinearLayout(this).apply {
+        // One primary row only; everything else lives in the More sheet (showMoreSheet),
+        // and most manipulation can be done hands-free by voice.
+        val primaryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val cameraButton = actionButton("Camera: Back · tap to switch") { switchCameraFacing() }
-        cameraSwitchButton = cameraButton
-        cameraControls.addView(cameraButton, weightParams())
-        toolbar.addView(cameraControls, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        primaryRow.addView(actionButton("Cube +") { setObjectMode(SpatialObjectKind.CUBE) }, weightParams())
+        primaryRow.addView(actionButton("Panel +") { setObjectMode(SpatialObjectKind.PANEL) }, weightParams())
+        primaryRow.addView(actionButton("Move") { setInteractionMode(InteractionMode.SELECT) }, weightParams())
+        primaryRow.addView(actionButton("Ask TIP") { showSpatialAgentConsole() }, weightParams())
+        primaryRow.addView(actionButton("More") { showMoreSheet() }, weightParams())
+        toolbar.addView(primaryRow, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
 
-        val workflowButtons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        // Mic orb: tap-to-talk entry point (also works when wake mode is off).
+        micOrbButton = Button(this).apply {
+            text = "TALK"
+            textSize = 11f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xE61F7A6D.toInt())
+                setStroke(dp(2), 0xFFBFEFE6.toInt())
+            }
+            setOnClickListener { onMicOrbTapped() }
         }
-        workflowButtons.addView(actionButton("Place") { setInteractionMode(InteractionMode.PLACE) }, weightParams())
-        workflowButtons.addView(actionButton("Select / move") { setInteractionMode(InteractionMode.SELECT) }, weightParams())
-        workflowButtons.addView(actionButton("Delete") { deleteSelectedObject() }, weightParams())
-        workflowButtons.addView(actionButton("Clear") { clearWorkspace() }, weightParams())
-        toolbar.addView(workflowButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-
-        val objectButtons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        objectButtons.addView(actionButton("Cube") { setObjectMode(SpatialObjectKind.CUBE) }, weightParams())
-        objectButtons.addView(actionButton("Panel") { setObjectMode(SpatialObjectKind.PANEL) }, weightParams())
-        objectButtons.addView(actionButton("Smaller") { resizeSelectedObject(0.85) }, weightParams())
-        objectButtons.addView(actionButton("Larger") { resizeSelectedObject(1.18) }, weightParams())
-        objectButtons.addView(actionButton("Rotate −") { rotateSelectedObject(-15.0) }, weightParams())
-        objectButtons.addView(actionButton("Rotate +") { rotateSelectedObject(15.0) }, weightParams())
-        objectButtons.addView(actionButton("Reinit") { reinitializeTracking() }, weightParams())
-        toolbar.addView(objectButtons, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-
-        val agentControls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        agentControls.addView(actionButton("Spatial agent · type or speak") { showSpatialAgentConsole() }, weightParams())
-        toolbar.addView(agentControls, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        val orbParams = FrameLayout.LayoutParams(dp(84), dp(84), Gravity.BOTTOM or Gravity.END)
+        orbParams.setMargins(0, 0, dp(18), dp(150))
+        root.addView(micOrbButton, orbParams)
         refreshWorkspaceUi()
         val toolbarParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         toolbarParams.setMargins(dp(10), dp(8), dp(10), dp(10))
         root.addView(toolbar, toolbarParams)
 
         setContentView(root)
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Voice navigation (wake word + tap-to-talk) and the More sheet.
+    // --------------------------------------------------------------------------------------------
+
+    private fun hasMicPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    private fun withMicPermission(wantsNotifications: Boolean, action: () -> Unit) {
+        pendingMicAction = action
+        pendingMicWantsNotifications = wantsNotifications
+        if (hasMicPermission()) {
+            onMicPermissionReady()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC_PERMISSION_REQUEST)
+        }
+    }
+
+    private fun onMicPermissionReady(force: Boolean = false) {
+        if (!force && pendingMicWantsNotifications && needsNotificationPermission()) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
+            return
+        }
+        val action = pendingMicAction
+        pendingMicAction = null
+        pendingMicWantsNotifications = false
+        action?.invoke()
+    }
+
+    private fun onMicOrbTapped() {
+        if (!voiceInputConsentGranted) {
+            showVoiceConsentDialog { onMicOrbTapped() }
+            return
+        }
+        withMicPermission(wantsNotifications = false) {
+            if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                setMicOrbLabel("LISTENING")
+                TipWakeWordService.talk(this)
+            } else {
+                launchVoiceRecognition()
+            }
+        }
+    }
+
+    private fun showVoiceConsentDialog(onAgree: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle("Voice input")
+            .setMessage("TIP uses Android's speech recognizer in-process. Depending on this device, recognition may process audio over the network; TIP itself makes and stores no recording. Continue?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue") { _, _ ->
+                voiceInputConsentGranted = true
+                onAgree()
+            }
+            .show()
+    }
+
+    private fun enableWakeMode() {
+        if (!TipVoiceSettings.hasContinuousListeningConsent(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("Always-on listening")
+                .setMessage("\"Hey TIP\" keeps the microphone recognizer looping in a foreground service so TIP can hear the wake phrase in the background. Depending on this device, recognition may process audio over the network; TIP itself makes and stores no recording. A notification with Stop stays visible while listening is on, and battery/network use will increase. Turn this on?")
+                .setNegativeButton("Cancel") { _, _ -> updateWakeToggleButton() }
+                .setPositiveButton("Turn on") { _, _ ->
+                    TipVoiceSettings.setContinuousListeningConsent(this, true)
+                    enableWakeMode()
+                }
+                .show()
+            return
+        }
+        withMicPermission(wantsNotifications = true) {
+            TipVoiceSettings.setWakeEnabled(this, true)
+            TipWakeWordService.startWake(this)
+            refreshMicOrbLabel()
+            updateWakeToggleButton()
+            Toast.makeText(this, "Say \"Hey TIP\" followed by a command", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun disableWakeMode() {
+        TipVoiceSettings.setWakeEnabled(this, false)
+        TipWakeWordService.stop(this)
+        refreshMicOrbLabel()
+        updateWakeToggleButton()
+    }
+
+    private fun updateWakeToggleButton() {
+        val enabled = TipVoiceSettings.isWakeEnabled(this) && hasMicPermission()
+        wakeToggleButton?.text = if (enabled) "\"Hey TIP\" wake word: on" else "\"Hey TIP\" wake word: off"
+    }
+
+    private fun setMicOrbLabel(text: String) {
+        micOrbButton?.text = text
+    }
+
+    private fun refreshMicOrbLabel() {
+        val orb = micOrbButton ?: return
+        orb.text = if (TipVoiceSettings.isWakeEnabled(this) && hasMicPermission()) "HEY TIP" else "TALK"
+    }
+
+    /** Entry point for every recognized command (tap-orb, wake word, or service launch). */
+    private fun handleVoiceTranscript(command: String) {
+        if (isFinishing || isDestroyed) return
+        when (val routed = VoiceCommandRouter.route(command, wakeRequired = false)) {
+            VoiceCommand.WakeOnly -> setMicOrbLabel("SPEAK…")
+            VoiceCommand.NotForTip -> Unit
+            VoiceCommand.OpenVirtualCalculator -> submitVoiceTask("open virtual calculator")
+            is VoiceCommand.PlayOnVirtualScreen -> submitVoiceTask(
+                if (routed.query == null) "open youtube on virtual screen" else "play youtube ${routed.query}",
+            )
+            is VoiceCommand.VirtualScreenQuestion -> submitVoiceTask(routed.task)
+            is VoiceCommand.SpatialTask -> submitVoiceTask(routed.task)
+        }
+    }
+
+    private fun submitVoiceTask(task: String) {
+        val clean = task.trim()
+        if (clean.isEmpty()) return
+        if (activeAgentCancellation != null) {
+            Toast.makeText(this, "TIP is busy with the previous task", Toast.LENGTH_SHORT).show()
+            return
+        }
+        speakNextAgentResult = true
+        setMicOrbLabel("WORKING")
+        if (agentConsoleDialog?.isShowing == true) {
+            agentTaskEditText?.setText(clean)
+            agentTaskEditText?.setSelection(clean.length)
+        }
+        runSpatialAgent(clean)
+    }
+
+    private fun showMoreSheet() {
+        if (agentConsoleDialog?.isShowing == true) return
+        var dialog: AlertDialog? = null
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        fun sheetButton(label: String, dismiss: Boolean = true, action: () -> Unit): Button =
+            Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 14f
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener {
+                    if (dismiss) dialog?.dismiss()
+                    action()
+                }
+            }.also { button ->
+                panel.addView(button, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(0, dp(3), 0, dp(3))
+                })
+            }
+
+        val cameraButton = sheetButton("Camera · tap to switch", dismiss = false) { switchCameraFacing() }
+        cameraSwitchButton = cameraButton
+        updateCameraSwitchButton()
+
+        val wakeButton = sheetButton("\"Hey TIP\" wake word: off", dismiss = false) {
+            if (TipVoiceSettings.isWakeEnabled(this@MainActivity)) disableWakeMode() else enableWakeMode()
+        }
+        wakeToggleButton = wakeButton
+        updateWakeToggleButton()
+
+        val speechButton = sheetButton(if (speechOutputEnabled) "Voice replies: on" else "Voice replies: off", dismiss = false) {
+            toggleSpeechOutput()
+        }
+        speechOutputButton = speechButton
+
+        sheetButton("Diagnostics: tap to show / hide", dismiss = false) {
+            diagnosticsVisible = !diagnosticsVisible
+            diagnosticsText.visibility = if (diagnosticsVisible) View.VISIBLE else View.GONE
+        }
+
+        panel.addView(TextView(this).apply {
+            text = "Selected object"
+            textSize = 12f
+            setTextColor(0xFF5A6B75.toInt())
+            setPadding(0, dp(12), 0, dp(2))
+        })
+        val objectRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        objectRow.addView(actionButton("Smaller") { resizeSelectedObject(0.85) }, weightParams())
+        objectRow.addView(actionButton("Larger") { resizeSelectedObject(1.18) }, weightParams())
+        objectRow.addView(actionButton("Rotate −") { rotateSelectedObject(-15.0) }, weightParams())
+        objectRow.addView(actionButton("Rotate +") { rotateSelectedObject(15.0) }, weightParams())
+        objectRow.addView(actionButton("Delete") { deleteSelectedObject() }, weightParams())
+        panel.addView(objectRow)
+
+        sheetButton("Hide / show virtual screen") {
+            val selected = workspace.snapshot().objects.firstOrNull {
+                it.id == workspace.snapshot().selectedObjectId && it.kind == SpatialObjectKind.VIRTUAL_SCREEN
+            }
+            if (selected == null) {
+                Toast.makeText(this@MainActivity, "Select a virtual screen first", Toast.LENGTH_SHORT).show()
+            } else {
+                hiddenPanelObjectId = if (hiddenPanelObjectId == selected.id) null else selected.id
+                refreshVirtualPanel()
+            }
+        }
+        sheetButton("Clear workspace") { clearWorkspace() }
+        sheetButton("Reinitialize tracking") { reinitializeTracking() }
+        sheetButton("Provider & privacy") { showSpatialAgentSettings() }
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle("More")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .create()
+        dialog.setOnDismissListener {
+            if (cameraSwitchButton === cameraButton) cameraSwitchButton = null
+            if (wakeToggleButton === wakeButton) wakeToggleButton = null
+            if (speechOutputButton === speechButton) speechOutputButton = null
+        }
+        dialog.show()
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Virtual-screen overlay host: anchors calculator / YouTube views over their GL panels.
+    // --------------------------------------------------------------------------------------------
+
+    private fun refreshVirtualPanel() {
+        val layer = panelLayer ?: return
+        if (!::workspace.isInitialized) return
+        val snapshot = workspace.snapshot()
+        val selected = snapshot.objects.firstOrNull { it.id == snapshot.selectedObjectId }
+        val panel = selected?.takeIf {
+            it.kind == SpatialObjectKind.VIRTUAL_SCREEN && it.panelContent != null && it.id != hiddenPanelObjectId
+        }
+        if (panel == null) {
+            hideVirtualPanelView()
+            return
+        }
+        val content = panel.panelContent ?: return
+        if (activePanelObjectId != panel.id || activePanelView == null) {
+            hideVirtualPanelView()
+            val view: View = when (content) {
+                PanelContent.CALCULATOR -> CalculatorPanelView(this) { closeVirtualPanel(panel.id) }
+                PanelContent.YOUTUBE -> YoutubePanelView(this) { closeVirtualPanel(panel.id) }
+                    .also { activeYoutubeView = it }
+            }
+            activePanelView = view
+            activePanelObjectId = panel.id
+            activePanelSource = panel.panelSource
+            layer.addView(view, FrameLayout.LayoutParams(dp(560), dp(360)))
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(dp(560), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(dp(360), View.MeasureSpec.EXACTLY),
+            )
+        }
+        if (content == PanelContent.YOUTUBE) {
+            activeYoutubeView?.loadSource(panel.panelSource)
+            activePanelSource = panel.panelSource
+        }
+        updateVirtualPanelTransform()
+        startPanelTick()
+    }
+
+    private fun closeVirtualPanel(objectId: String) {
+        if (hiddenPanelObjectId == objectId) hiddenPanelObjectId = null
+        if (applyWorkspaceCommand(WorkspaceCommand.DeleteObject(objectId))) {
+            refreshWorkspaceUi()
+        }
+    }
+
+    private fun hideVirtualPanelView() {
+        val view = activePanelView ?: return
+        panelLayer?.removeView(view)
+        activeYoutubeView?.destroyView()
+        activeYoutubeView = null
+        activePanelView = null
+        activePanelObjectId = null
+        activePanelSource = null
+    }
+
+    private fun startPanelTick() {
+        if (panelTickRunning) return
+        panelTickRunning = true
+        mainHandler.post(panelTick)
+    }
+
+    private fun updateVirtualPanelTransform() {
+        val view = activePanelView ?: return
+        val objectId = activePanelObjectId ?: return
+        val poseState = glView.spatialRenderer.currentPose()?.state
+        val corners = if (poseState == TrackingState.TRACKING) {
+            glView.spatialRenderer.projectObjectCorners(objectId)
+        } else {
+            null
+        }
+        if (corners == null || corners.size < 4) {
+            if (view.visibility == View.VISIBLE) {
+                view.visibility = View.INVISIBLE
+                activeYoutubeView?.pausePlayback()
+            }
+            return
+        }
+        val topLeft = corners[0]
+        val topRight = corners[1]
+        val bottomRight = corners[2]
+        val bottomLeft = corners[3]
+        val width = (hypot(topRight.x - topLeft.x, topRight.y - topLeft.y) +
+            hypot(bottomRight.x - bottomLeft.x, bottomRight.y - bottomLeft.y)) * 0.5
+        val height = (hypot(bottomLeft.x - topLeft.x, bottomLeft.y - topLeft.y) +
+            hypot(bottomRight.x - topRight.x, bottomRight.y - topRight.y)) * 0.5
+        if (width < 120.0 || height < 80.0) {
+            if (view.visibility == View.VISIBLE) {
+                view.visibility = View.INVISIBLE
+                activeYoutubeView?.pausePlayback()
+            }
+            return
+        }
+        val baseWidth = view.layoutParams?.width?.takeIf { it > 0 } ?: dp(560)
+        val baseHeight = view.layoutParams?.height?.takeIf { it > 0 } ?: dp(360)
+        val centerX = (topLeft.x + topRight.x + bottomRight.x + bottomLeft.x) * 0.25
+        val centerY = (topLeft.y + topRight.y + bottomRight.y + bottomLeft.y) * 0.25
+        val angleDegrees = atan2(topRight.y - topLeft.y, topRight.x - topLeft.x) * 180.0 / PI
+        if (view.visibility != View.VISIBLE) {
+            view.visibility = View.VISIBLE
+            activeYoutubeView?.resumePlayback()
+        }
+        view.translationX = (centerX - baseWidth * 0.5).toFloat()
+        view.translationY = (centerY - baseHeight * 0.5).toFloat()
+        view.rotation = angleDegrees.toFloat()
+        view.scaleX = (width / baseWidth).toFloat().coerceIn(0.25f, 3f)
+        view.scaleY = (height / baseHeight).toFloat().coerceIn(0.25f, 3f)
     }
 
     private fun showSpatialAgentConsole() {
@@ -502,7 +924,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         })
         panel.addView(header)
         panel.addView(TextView(this).apply {
-            text = "Ask TIP to place or manipulate this session's virtual objects. Placement uses the current tracked camera pose and arbitrary map units."
+            text = "Ask TIP to place or manipulate this session's virtual objects, or open a virtual calculator / YouTube screen. Placement uses the current tracked camera pose and arbitrary map units."
             textSize = 12f
             setTextColor(0xFF48565F.toInt())
             setPadding(0, dp(4), 0, dp(6))
@@ -513,7 +935,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             setBackgroundColor(0xFFF1F4F5.toInt())
         }
         val outputLabel = TextView(this).apply {
-            text = "Local spatial assistant is ready. Try: ‘Place a cube’, ‘Move the cube left’, or ‘List objects’."
+            text = "Local spatial assistant is ready. Try: ‘Place a cube’, ‘Open a virtual calculator’, ‘Play lo-fi beats on YouTube’, or ‘List objects’. Or just say “Hey TIP” followed by a command."
             textSize = 13f
             setTextColor(0xFF162027.toInt())
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -524,16 +946,16 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         panel.addView(outputScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val taskInput = EditText(this).apply {
-            hint = "Type a spatial task…"
+            hint = "Type a task — or tap Voice input and speak…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             minLines = 2
             maxLines = 3
-            showSoftInputOnFocus = false
+            showSoftInputOnFocus = true
             setPadding(dp(10), dp(6), dp(10), dp(6))
         }
         agentTaskEditText = taskInput
         panel.addView(taskInput, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        addSpatialAgentKeyboard(panel)
+        // The system keyboard is used now; voice input covers hands-free entry.
 
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -591,67 +1013,6 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         dialog.show()
     }
 
-    private fun addSpatialAgentKeyboard(parent: LinearLayout) {
-        val rows = listOf(
-            listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
-            listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
-            listOf("z", "x", "c", "v", "b", "n", "m", ".", "⌫"),
-        )
-        rows.forEach { keys ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            keys.forEach { key ->
-                row.addView(Button(this).apply {
-                    text = key
-                    textSize = 14f
-                    isAllCaps = false
-                    minWidth = 0
-                    setPadding(dp(2), 0, dp(2), 0)
-                    setOnClickListener { insertSpatialAgentKey(key) }
-                }, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-                    setMargins(dp(1), dp(1), dp(1), dp(1))
-                })
-            }
-            parent.addView(row, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
-        val bottomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        listOf("Clear", "Space", "?", "⌫").forEach { key ->
-            bottomRow.addView(Button(this).apply {
-                text = key
-                textSize = 12f
-                isAllCaps = false
-                setOnClickListener {
-                    when (key) {
-                        "Clear" -> agentTaskEditText?.text?.clear()
-                        "Space" -> insertSpatialAgentKey(" ")
-                        else -> insertSpatialAgentKey(key)
-                    }
-                }
-            }, LinearLayout.LayoutParams(0, dp(36), if (key == "Space") 3f else 1f).apply {
-                setMargins(dp(1), dp(1), dp(1), dp(1))
-            })
-        }
-        parent.addView(bottomRow, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-    }
-
-    private fun insertSpatialAgentKey(key: String) {
-        val field = agentTaskEditText ?: return
-        val text = field.text ?: return
-        val start = field.selectionStart.coerceAtLeast(0)
-        val end = field.selectionEnd.coerceAtLeast(start)
-        if (key == "⌫") {
-            if (start != end) text.delete(start, end)
-            else if (start > 0) text.delete(start - 1, start)
-        } else {
-            text.replace(start, end, key)
-        }
-        field.setSelection((start + if (key == "⌫") 0 else key.length).coerceIn(0, text.length))
-    }
 
     private fun showSpatialAgentSettings() {
         val current = spatialAgentSettingsStore.load()
@@ -827,7 +1188,13 @@ class MainActivity : Activity(), Camera2Engine.Listener {
             append("\n")
         }
         appendSpatialAgentOutput(summary)
-        if (agentConsoleDialog?.isShowing == true) speakSpatialAgentReply(result.message)
+        val shouldSpeak = speakNextAgentResult || agentConsoleDialog?.isShowing == true
+        speakNextAgentResult = false
+        refreshMicOrbLabel()
+        if (shouldSpeak) speakSpatialAgentReply(result.message)
+        if (agentConsoleDialog?.isShowing != true) {
+            Toast.makeText(this, "$label: ${result.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun appendSpatialAgentOutput(message: String) {
@@ -967,19 +1334,18 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     }
 
     private fun requestVoiceInput() {
-        if (voiceInputConsentGranted) {
-            launchVoiceRecognition()
+        if (!voiceInputConsentGranted) {
+            showVoiceConsentDialog { requestVoiceInput() }
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Voice input privacy")
-            .setMessage("Voice input opens Android's speech-recognition service. TIP requests offline recognition when available, but the selected recognizer may still process audio outside this app. No recording is made by TIP. Continue?")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Continue") { _, _ ->
-                voiceInputConsentGranted = true
+        withMicPermission(wantsNotifications = false) {
+            if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                // In-TIP session: the transcript arrives via TipVoiceBus and runs directly.
+                TipWakeWordService.talk(this)
+            } else {
                 launchVoiceRecognition()
             }
-            .show()
+        }
     }
 
     private fun launchVoiceRecognition() {
@@ -1074,6 +1440,7 @@ class MainActivity : Activity(), Camera2Engine.Listener {
                 "${format("%.2f", it.scale.x)} × ${format("%.2f", it.scale.y)} × ${format("%.2f", it.scale.z)}"
         } ?: "${snapshot.objects.size} object${if (snapshot.objects.size == 1) "" else "s"} · tap an object to select it"
         glView.requestRender()
+        refreshVirtualPanel()
     }
 
     private fun selectObject(objectId: String?) {
@@ -1526,6 +1893,12 @@ class MainActivity : Activity(), Camera2Engine.Listener {
         val gyroDescription = sensors.sensors.firstOrNull { it.type == Sensor.TYPE_GYROSCOPE }
         val accelDescription = sensors.sensors.firstOrNull { it.type == Sensor.TYPE_ACCELEROMETER }
         val status = tracker.status
+        statusPill?.apply {
+            text = "● ${status.state.name}"
+            setTextColor(
+                if (status.state == TrackingState.TRACKING) 0xFF7DFFC4.toInt() else Color.WHITE,
+            )
+        }
         val pose = tracker.lastPose
         val calibration = camera?.intrinsics?.source?.name ?: "—"
         val syncText = tracker.sensorSkewMs?.let { format("%.2f ms", it) }
@@ -1652,8 +2025,11 @@ class MainActivity : Activity(), Camera2Engine.Listener {
     private fun format(pattern: String, vararg values: Any): String = String.format(Locale.US, pattern, *values)
 
     companion object {
+        const val EXTRA_VOICE_COMMAND = "dev.tip.spatial.extra.VOICE_COMMAND"
         private const val CAMERA_PERMISSION_REQUEST = 4101
         private const val VOICE_INPUT_REQUEST = 4102
+        private const val MIC_PERMISSION_REQUEST = 4103
+        private const val NOTIFICATION_PERMISSION_REQUEST = 4104
         private const val MAX_AGENT_TRANSCRIPT_CHARS = 12_000
         private const val MAX_AGENT_APPROVAL_WAIT_MS = 60_000L
         private const val MAX_AGENT_SPATIAL_OBSERVATION_AGE_NS = 500_000_000L

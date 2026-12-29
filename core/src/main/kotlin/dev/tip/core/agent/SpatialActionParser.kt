@@ -1,5 +1,7 @@
 package dev.tip.core.agent
 
+import dev.tip.core.workspace.PanelContent
+import dev.tip.core.workspace.SpatialObject
 import dev.tip.core.workspace.SpatialObjectKind
 
 /** Strict versioned JSON boundary for model-generated spatial actions. */
@@ -64,6 +66,48 @@ object SpatialActionParser {
                     return reject("Placement values are outside the supported range.")
                 }
                 SpatialAction.PlaceObject(kind, name, distance, offsetX, offsetY)
+            }
+            "open_virtual_panel" -> {
+                if (!arguments.hasOnly("content", "name", "source", "distance", "offset_x", "offset_y") || !arguments.hasRequired("content")) {
+                    return reject("open_virtual_panel requires content; name, source, distance, offset_x, and offset_y are optional.")
+                }
+                val content = when ((arguments.string("content") ?: "").lowercase()) {
+                    "calculator" -> PanelContent.CALCULATOR
+                    "youtube" -> PanelContent.YOUTUBE
+                    else -> return reject("open_virtual_panel content must be calculator or youtube.")
+                }
+                val defaultName = if (content == PanelContent.CALCULATOR) "Calculator" else "YouTube screen"
+                val name = if (arguments.containsKey("name")) {
+                    arguments.string("name")?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_NAME_LENGTH }
+                        ?: return reject("Object name must contain 1..$MAX_NAME_LENGTH characters.")
+                } else {
+                    defaultName
+                }
+                val source = when (val value = arguments["source"]) {
+                    null, JsonValue.NullValue -> null
+                    is JsonValue.StringValue -> value.value.takeIf {
+                        it.isNotBlank() && it.length <= SpatialObject.MAX_PANEL_SOURCE_LENGTH && it.none { c -> c == '\n' || c == '\r' }
+                    } ?: return reject("Panel source must contain 1..${SpatialObject.MAX_PANEL_SOURCE_LENGTH} characters without line breaks.")
+                    else -> return reject("Panel source must be a string.")
+                }
+                if (content != PanelContent.YOUTUBE && source != null) {
+                    return reject("Only YouTube panels may carry a source.")
+                }
+                val distance = arguments.optionalNumber("distance", 0.9) ?: return reject("distance must be a finite JSON number.")
+                val offsetX = arguments.optionalNumber("offset_x", 0.0) ?: return reject("offset_x must be a finite JSON number.")
+                val offsetY = arguments.optionalNumber("offset_y", 0.0) ?: return reject("offset_y must be a finite JSON number.")
+                if (distance !in 0.2..4.0 || absValue(offsetX) > 2.0 || absValue(offsetY) > 2.0) {
+                    return reject("Placement values are outside the supported range.")
+                }
+                SpatialAction.OpenVirtualPanel(content, name, source, distance, offsetX, offsetY)
+            }
+            "set_panel_source" -> {
+                if (!arguments.hasExactly("object_id", "source")) return reject("set_panel_source requires object_id and source.")
+                val id = arguments.requiredId("object_id") ?: return reject("object_id must be a non-empty string.")
+                val source = arguments.string("source")?.takeIf {
+                    it.isNotBlank() && it.length <= SpatialObject.MAX_PANEL_SOURCE_LENGTH && it.none { c -> c == '\n' || c == '\r' }
+                } ?: return reject("Panel source must contain 1..${SpatialObject.MAX_PANEL_SOURCE_LENGTH} characters without line breaks.")
+                SpatialAction.SetPanelSource(id, source)
             }
             "translate_object" -> {
                 if (!arguments.hasExactly("object_id", "dx", "dy", "dz")) return reject("translate_object requires object_id, dx, dy, and dz.")
